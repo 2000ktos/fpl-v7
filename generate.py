@@ -701,6 +701,7 @@ def calc_gw_avail(status_p, chance_p, ret_date, gw_num):
 
 kokpit_rows = []
 planer_xpts_map = {}
+buk_rows = []
 
 for _, p in df_p.iterrows():
     zaw = p['player']
@@ -804,7 +805,41 @@ for _, p in df_p.iterrows():
         'xm': int(round(x_mins_base)),
         'gws': gw_xpts_dict
     }
-
+    # Skaner BUK (gracze pola >=90 min, Niedobór/90 = xG/90 - G/90 + Szansa na gola / Kurs fair)
+    if minuty >= 90.0 and poz in ('DEF', 'MID', 'FWD'):
+        gd1_b = gw_details.get(rolling_gws[0], {'fx': {'text': 'BLANK', 'opp': '', 'ha': '', 'fdr_atk': 0, 'matches': []}, 'brk': [0.0]*9, 'xgc': 0.0}) if rolling_gws else {'fx': {'text': 'BLANK', 'opp': '', 'ha': '', 'fdr_atk': 0, 'matches': []}, 'brk': [0.0]*9, 'xgc': 0.0}
+        fx1_b = gd1_b['fx']
+        opp1_b = fx1_b['opp']
+        xgc_opp_b = round(float(gd1_b['xgc']), 2)
+        ppda_opp_b = round(float(short_to_ppda.get(opp1_b, 0.0)), 2) if opp1_b else 0.0
+        xg_tot_b = float(p['xG'])
+        g_tot_b = int(p['G'])
+        xg90_b = (xg_tot_b / minuty) * 90.0
+        g90_b = (g_tot_b / minuty) * 90.0
+        def90_b = xg90_b - g90_b
+        deftot_b = xg_tot_b - g_tot_b
+        exp_g1_b = float(gd1_b['brk'][1]) / GOAL_PTS.get(poz, 4.0)
+        p_goal_b = (1.0 - math.exp(-exp_g1_b)) * 100.0 if exp_g1_b > 0 else 0.0
+        fair_odds_b = round(100.0 / p_goal_b, 2) if p_goal_b >= 1.0 else 0.0
+        has_fix_b = bool(fx1_b.get('matches'))
+        active_b = (status_p != 'u' and chance_p > 0 and has_fix_b)
+        if active_b and def90_b >= 0.25 and xgc_opp_b > med_npxgc90 and 0 < ppda_opp_b < med_ppda:
+            setup_b, setup_rank_b = "🔥 KANDYDAT NA GOLA", 2
+        elif active_b and def90_b >= 0.15 and (xgc_opp_b > med_npxgc90 or (0 < ppda_opp_b < med_ppda)):
+            setup_b, setup_rank_b = "⚡ BLISKI GOLA", 1
+        else:
+            setup_b, setup_rank_b = "", 0
+        buk_rows.append({
+            'Zawodnik': zaw, 'Klub': klub, 'Pozycja': poz, 'Cena': round(float(p['Cena']), 1),
+            'Minuty': int(minuty), 'Min_L5': int(min_l5), 'xG_L5': round(xg_l5, 2),
+            'Mecz': fx1_b['text'] or 'BLANK', 'FDR_Atk': int(fx1_b.get('fdr_atk', 0)) if has_fix_b else 0,
+            'xG': round(xg_tot_b, 2), 'G': g_tot_b, 'xG90': round(xg90_b, 2),
+            'Def_90': round(def90_b, 2), 'Def_Tot': round(deftot_b, 2),
+            'xGC_Opp': xgc_opp_b, 'PPDA_Opp': ppda_opp_b,
+            'P_Goal': round(p_goal_b, 1), 'Fair_Odds': fair_odds_b,
+            'Setup': setup_b, 'Setup_Rank': setup_rank_b,
+            'status': status_p, 'chance': chance_p, 'news': news_p, 'is_pen': int(p['is_pen'])
+        })
     # Filtr wejściowy do Kokpitu (>=50 min średnio w sezonie, w L5 LUB powrót >=60 min w ostatniej kolejce)
     if minuty <= 0 or (sr_min < 50.0 and sr_min_l5 < 50.0 and last_min < 60):
         continue
@@ -1018,7 +1053,9 @@ json_catalog = df_all_catalog.to_json(orient='records')
 json_fdr = json.dumps(fdr_matrix)
 json_team_fix_short = json.dumps(team_fixtures_short)
 json_gw_meta = json.dumps(gw_meta)
+buk_rows.sort(key=lambda x: (x['Setup_Rank'], x['P_Goal'], x['Def_90']), reverse=True)
 json_kokpit = json.dumps(kokpit_rows)
+json_buk = json.dumps(buk_rows)
 json_planer_xpts = json.dumps(planer_xpts_map)
 json_radar_cuts = json.dumps(radar_cuts)
 json_rolling_gws = json.dumps([f"GW{g}" for g in rolling_gws] + [""] * (6 - len(rolling_gws)))
@@ -1297,6 +1334,16 @@ html_app = f"""<!DOCTYPE html>
   }}
   .sheet-tab.active {{ background: #ffffff; color: var(--excel-green); font-weight: 700; border-bottom: 3px solid var(--excel-green); }}
   .sub-section {{ padding: 14px 16px 6px; font-weight: 700; color: #107c41; font-size: 14px; background: #f8f9fa; border-top: 2px solid #d4d4d4; }}
+  .cmp-chk {{ cursor: pointer; margin-right: 5px; accent-color: var(--excel-green); vertical-align: middle; width: 14px; height: 14px; }}
+  tr.cmp-pinned td {{ background-color: #e6f4ec !important; }}
+  tr.cmp-pinned td.sticky-col {{ background-color: #d4ecdf !important; }}
+  tr.cmp-pinned-last td {{ border-bottom: 3px solid var(--excel-green) !important; }}
+  td.cmp-best {{ background-color: #c3ebd0 !important; color: #0b5d30 !important; font-weight: 800 !important; box-shadow: inset 0 0 0 1px #107c41; }}
+  .buk-fire {{ background-color: #d4edda !important; color: #0f5132 !important; font-weight: 700; text-align: left !important; }}
+  .buk-near {{ background-color: #fff3cd !important; color: #7a4f00 !important; font-weight: 700; text-align: left !important; }}
+  .buk-pos {{ background-color: #e3f5e8 !important; color: #0f5132 !important; font-weight: 700; }}
+  .buk-neg {{ color: #991b1b; }}
+  .buk-odds {{ font-weight: 700; color: #0b4a7d; background-color: #eef6fc !important; }}
 </style>
 </head>
 <body>
@@ -1402,6 +1449,10 @@ html_app = f"""<!DOCTYPE html>
       <div class="toolbar-group">
         <label style="cursor:pointer;"><input type="checkbox" id="kShowTech" onchange="renderKokpit()"> Pokaż ukryte (składowe xPts, xGC 2-6, Szyfr)</label>
       </div>
+      <div class="toolbar-group">
+        <button class="mode-btn" id="kCmpOnlyBtn" onclick="toggleCmpOnly()" title="Pokaż wyłącznie zaznaczonych ptaszkiem zawodników">⚖️ Porównaj (0)</button>
+        <button class="act-btn danger" id="kCmpClearBtn" onclick="clearCmpPlayers()" style="display:none;" title="Odznacz wszystkich">✕ Wyczyść</button>
+      </div>
       <div style="margin-left:auto; font-weight:700; color:#107c41;" id="kCount"></div>
     </div>
     <div class="table-scroll"><table class="excel-table" id="tbl-kokpit"></table></div>
@@ -1488,6 +1539,38 @@ html_app = f"""<!DOCTYPE html>
     </div>
   </div>
 
+<!-- 7. SKANER BUK -->
+  <div id="tab-buk" class="tab-view">
+    <div class="toolbar">
+      <b>🎯 Skaner BUK (GW{next_gw_num})</b>
+      <div class="toolbar-group"><label>Szukaj:</label><input type="text" id="bSearch" placeholder="Zawodnik / klub..." oninput="renderBuk()"></div>
+      <div class="toolbar-group"><label>Min. minuty:</label>
+        <select id="bMinMins" onchange="renderBuk()">
+          <option value="90">&ge; 90 min</option>
+          <option value="180">&ge; 180 min</option>
+          <option value="270" selected>&ge; 270 min</option>
+          <option value="450">&ge; 450 min</option>
+        </select>
+      </div>
+      <div class="toolbar-group"><label style="cursor:pointer;"><input type="checkbox" id="bOnlySetup" checked onchange="renderBuk()"> Tylko 🔥 / ⚡</label></div>
+      <div class="toolbar-group"><label style="cursor:pointer;"><input type="checkbox" id="bShowDef" onchange="renderBuk()"> Pokaż też DEF</label></div>
+      <div class="toolbar-group"><label style="cursor:pointer;"><input type="checkbox" id="bHideInj" checked onchange="renderBuk()"> Ukryj kontuzjowanych (0%)</label></div>
+      <div style="margin-left:auto; font-weight:700; color:#107c41;" id="bCount"></div>
+    </div>
+    <div class="table-scroll">
+      <table class="excel-table" id="tbl-buk"></table>
+      <div class="scanner-legend">
+        <div class="scanner-legend-title">ℹ️ Jak działa Skaner BUK?</div>
+        <ul>
+          <li><b>Niedobór/90 (<code>xG/90 − G/90</code>):</b> pokazuje realną niedoskuteczność na 90 minut (działa także dla graczy z już zdobytymi bramkami). Obok widać <b>Niedobór (sez.)</b> = <code>xG − G</code> dla kontekstu próbki.</li>
+          <li><b>🔥 KANDYDAT NA GOLA:</b> Niedobór/90 &ge; <b>0.25</b> oraz oba warunki rywala: <b>xGC Rywala &gt; {med_npxgc90:.3f}</b> (dziurawa obrona) i <b>PPDA Rywala &lt; {med_ppda:.2f}</b> (wysoki pressing = miejsce na kontry).</li>
+          <li><b>⚡ BLISKI GOLA:</b> Niedobór/90 &ge; <b>0.15</b> oraz spełniony przynajmniej jeden warunek rywala (xGC &gt; mediana lub PPDA &lt; mediana).</li>
+          <li><b>Szansa na gola i Kurs fair:</b> wyliczane z silnika xPts (rozkład Poissona: <code>1 − e<sup>−λ</sup></code>, z uwzględnieniem xMins, formy L5, H/A i xGA rywala). Jeśli u bukmachera kurs na gola jest wyższy niż <b>Kurs fair</b>, typ ma matematyczne value.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
 </div>
 
 <div class="bottom-tabs">
@@ -1497,6 +1580,7 @@ html_app = f"""<!DOCTYPE html>
   <div class="sheet-tab active" onclick="switchTab('kokpit', this)">4. 🎛️ Kokpit</div>
   <div class="sheet-tab" onclick="switchTab('scanner', this)">5. 💣 Skaner Wildcard i Free Hit</div>
   <div class="sheet-tab" onclick="switchTab('planer', this)">6. 🗓️ Planer</div>
+  <div class="sheet-tab" onclick="switchTab('buk', this)">7. 🎯 Skaner BUK</div>
 </div>
 
 <script>
@@ -1507,6 +1591,9 @@ const dataFDR = {json_fdr};
 const teamFixShort = {json_team_fix_short};
 const gwMeta = {json_gw_meta};
 const dataKokpit = {json_kokpit};
+const dataBuk = {json_buk};
+const medXgc = {med_npxgc90:.3f};
+const medPpda = {med_ppda:.2f};
 const planerXptsMap = {json_planer_xpts};
 const radarCuts = {json_radar_cuts};
 const rollingGWs = {json_rolling_gws};
@@ -1587,7 +1674,16 @@ const TIPS = {{
   PLR_STATUS: {{ title: 'Status gracza w Planerze', body: '💎 Premium (bez alarmu sprzedaży), 🪵 Słup (tani rezerwowy, priorytet na ławkę w Auto-ławce), ♻️ Rotacja (oceniany pod kątem terminarza).' }},
   PLR_DEC: {{ title: 'Decyzja (Alarm kalendarzowy)', body: 'Ostrzega przed serią 3 trudnych meczów pod rząd (FDR 4 lub 5 dopasowany do pozycji) w oknie 12 GW.' }},
   PLR_OUTIN: {{ title: 'Kolumna OUT / IN', body: 'Wpisz numer kolejki sprzedaży (OUT) lub zakupu (IN). Kliknięcie kafelka meczu sadza gracza na ławce (Ł).' }},
-  PLR_AUTO: {{ title: '⚡ Auto-ławka (po xPts)', body: 'Automatycznie wybiera optymalną wyjściową 11 na wybraną kolejkę pod <b>najwyższą sumę xPts</b> (z zachowaniem legalnej formacji FPL, sadzając najpierw graczy ze statusem 🪵 Słup i kontuzjowanych 0%).' }}
+  PLR_AUTO: {{ title: '⚡ Auto-ławka (po xPts)', body: 'Automatycznie wybiera optymalną wyjściową 11 na wybraną kolejkę pod <b>najwyższą sumę xPts</b> (z zachowaniem legalnej formacji FPL, sadzając najpierw graczy ze statusem 🪵 Słup i kontuzjowanych 0%).' }},
+
+  // Zakładka 7: Skaner BUK
+  B_DEF90: {{ title: 'Niedobór/90 (xG/90 − G/90)', body: 'Różnica między oczekiwanym a faktycznym tempem strzelania bramek na 90 min. Dodatnia wartość oznacza, że zawodnik marnuje sytuacje i statystycznie „wisi mu gol”.' }},
+  B_DEFTOT: {{ title: 'Niedobór (sezon: xG − G)', body: 'Łączna różnica między sezonowym xG a zdobytymi golami. Pozwala odróżnić duży niedobór po wielu meczach od małej próbki.' }},
+  B_XGC: {{ title: 'xGC Rywala (H/A)', body: 'Oczekiwane bramki tracone przez rywala (z korektą dom/wyjazd). Zielone podświetlenie oznacza wartość <b>powyżej ligowej mediany</b>.' }},
+  B_PPDA: {{ title: 'PPDA Rywala', body: 'Intensywność pressingu rywala. Zielone podświetlenie oznacza wartość <b>poniżej ligowej mediany</b> (wysoki pressing = otwarta gra i miejsce na kontry).' }},
+  B_PGOAL: {{ title: 'Szansa na gola (Poisson)', body: 'Prawdopodobieństwo zdobycia min. 1 gola w najbliższej kolejce z silnika xPts: <b>1 − e<sup>−λ</sup></b> (uwzględnia xMins, formę L5, H/A i xGA rywala).' }},
+  B_ODDS: {{ title: 'Kurs fair (1 / P)', body: 'Uczciwy kurs bukmacherski wynikający z naszego modelu. Jeśli u bukmachera wisi <b>wyższy kurs</b> niż tutaj, typ ma matematyczne value.' }},
+  B_SETUP: {{ title: 'Setup BUK', body: '<b>🔥 KANDYDAT NA GOLA:</b> Niedobór/90 ≥ 0.25 + oba warunki rywala (xGC &gt; mediana i PPDA &lt; mediana).<br><b>⚡ BLISKI GOLA:</b> Niedobór/90 ≥ 0.15 + min. jeden warunek rywala.' }}
 }};
 
 let pinnedTipEl = null;
@@ -1753,6 +1849,9 @@ function xptsTierClass(v) {{
 let plSort = {{ col: 'points', asc: false }};
 let pSort = {{ col: 'G', asc: false }};
 let kSort = {{ col: 'xPts_6GW', asc: false }};
+let bSort = {{ col: 'Setup_Rank', asc: false }};
+let cmpPlayers = new Set();
+let cmpOnlyMode = false;
 let fdrMode = 'fdr_overall';
 let planerCellMode = 'text';
 let selectedLineupGw = planerGWs[0] || nextGwNum;
@@ -2036,6 +2135,43 @@ function getKokpitSortValue(row, col) {{
   return row[col];
 }}
 
+function updateCmpButtons() {{
+  const cnt = cmpPlayers.size;
+  const btn = document.getElementById('kCmpOnlyBtn');
+  const clr = document.getElementById('kCmpClearBtn');
+  if (btn) {{
+    btn.textContent = cmpOnlyMode ? `⚖️ Tylko porównywani (${{cnt}})` : `⚖️ Porównaj (${{cnt}})`;
+    btn.classList.toggle('active', cmpOnlyMode);
+  }}
+  if (clr) clr.style.display = cnt > 0 ? 'inline-block' : 'none';
+}}
+
+function toggleCmpPlayer(playerName) {{
+  if (!playerName) return;
+  if (cmpPlayers.has(playerName)) cmpPlayers.delete(playerName);
+  else cmpPlayers.add(playerName);
+  if (cmpPlayers.size === 0) cmpOnlyMode = false;
+  updateCmpButtons();
+  renderKokpit();
+}}
+
+function toggleCmpOnly() {{
+  if (!cmpOnlyMode && cmpPlayers.size === 0) {{
+    showToast('☝️ Zaznacz ptaszkiem min. 1 zawodnika po lewej stronie nazwiska.');
+    return;
+  }}
+  cmpOnlyMode = !cmpOnlyMode;
+  updateCmpButtons();
+  renderKokpit();
+}}
+
+function clearCmpPlayers() {{
+  cmpPlayers.clear();
+  cmpOnlyMode = false;
+  updateCmpButtons();
+  renderKokpit();
+}}
+
 function renderKokpit() {{
   const q = normStr(document.getElementById('kSearch').value);
   const qAlt = q.replace(/dj/g, 'd');
@@ -2051,24 +2187,51 @@ function renderKokpit() {{
   const mySquadSet = getMySquadSet();
   const myTargetsSet = getMyTargetsSet();
 
-  let rows = dataKokpit.filter(r => {{
-    if (q) {{
-      const np = normStr(r.Zawodnik);
-      const nk = normStr(r.Klub);
-      if (!np.includes(q) && !np.includes(qAlt) && !nk.includes(q)) return false;
-    }}
-    if (pos !== 'ALL' && r.Pozycja !== pos) return false;
-    if (r.Cena > maxP) return false;
-    if (trend !== 'ALL' && r.Trend_Code !== trend) return false;
-    if (minSt !== 'ALL' && r.Status_Min !== minSt) return false;
-    if (scen !== 'ALL' && r.Szyfr !== scen) return false;
-    if (onlyMine && !mySquadSet.has(r.Zawodnik)) return false;
-    if (hideInj && (r.chance === 0 || r.status === 'u')) return false;
-    return true;
-  }});
+  const pinnedRows = dataKokpit
+    .filter(r => cmpPlayers.has(r.Zawodnik))
+    .sort((a, b) => cmpVal(getKokpitSortValue(a, kSort.col), getKokpitSortValue(b, kSort.col), kSort.asc));
 
-  rows.sort((a, b) => cmpVal(getKokpitSortValue(a, kSort.col), getKokpitSortValue(b, kSort.col), kSort.asc));
-  document.getElementById('kCount').innerText = `Gracze w Kokpicie: ${{rows.length}} (>=50m sezon lub L5)`;
+  let otherRows = [];
+  if (!cmpOnlyMode) {{
+    otherRows = dataKokpit.filter(r => {{
+      if (cmpPlayers.has(r.Zawodnik)) return false;
+      if (q) {{
+        const np = normStr(r.Zawodnik);
+        const nk = normStr(r.Klub);
+        if (!np.includes(q) && !np.includes(qAlt) && !nk.includes(q)) return false;
+      }}
+      if (pos !== 'ALL' && r.Pozycja !== pos) return false;
+      if (r.Cena > maxP) return false;
+      if (trend !== 'ALL' && r.Trend_Code !== trend) return false;
+      if (minSt !== 'ALL' && r.Status_Min !== minSt) return false;
+      if (scen !== 'ALL' && r.Szyfr !== scen) return false;
+      if (onlyMine && !mySquadSet.has(r.Zawodnik)) return false;
+      if (hideInj && (r.chance === 0 || r.status === 'u')) return false;
+      return true;
+    }});
+    otherRows.sort((a, b) => cmpVal(getKokpitSortValue(a, kSort.col), getKokpitSortValue(b, kSort.col), kSort.asc));
+  }}
+
+  const rows = [...pinnedRows, ...otherRows];
+  updateCmpButtons();
+  document.getElementById('kCount').innerText = cmpOnlyMode
+    ? `Porównywani gracze: ${{pinnedRows.length}}`
+    : `Gracze w Kokpicie: ${{rows.length}}${{pinnedRows.length ? ` (w tym przypięci: ${{pinnedRows.length}})` : ' (>=50m sezon lub L5)'}}`;
+
+  // Wyznacz liderów wśród przypiętych graczy (gdy zaznaczono >=2)
+  const bestMap = {{}};
+  if (pinnedRows.length >= 2) {{
+    const minCols = ['Cena', 'xGC90_Team'];
+    const maxCols = ['xMins', 'xGI90', 'DefCon90', 'Min_L5', 'xG_L5', 'xGI90_L5', 'Szansa_CS', 'xPts_GW', 'xPts_6GW', 'xPts_Val'];
+    [...minCols, ...maxCols].forEach(col => {{
+      const vals = pinnedRows.map(r => Number(r[col] ?? 0));
+      const mn = Math.min(...vals);
+      const mx = Math.max(...vals);
+      if (mx - mn > 1e-9) {{
+        bestMap[col] = minCols.includes(col) ? mn : mx;
+      }}
+    }});
+  }}
 
   let cols = [
     {{ k: 'Zawodnik', lbl: 'Zawodnik', cls: 'text-left sticky-col', isPlayer: true }},
@@ -2129,10 +2292,18 @@ function renderKokpit() {{
     return `<th class="${{sticky}} ${{extraTh}}" onclick="sortKokpit('${{c.k}}')">${{c.lbl}}${{tipIcon(c.tip)}} ${{kSort.col===c.k ? (kSort.asc?'▲':'▼') : ''}}</th>`;
   }}).join('') + '</tr></thead><tbody>';
 
+  let normIdx = 0;
   rows.forEach((r, idx) => {{
-    html += `<tr><td class="text-center">${{idx+1}}</td>`;
+    const isPinned = cmpPlayers.has(r.Zawodnik);
+    const isLastPinned = isPinned && idx === pinnedRows.length - 1 && otherRows.length > 0;
+    const rowCls = isPinned ? (isLastPinned ? 'cmp-pinned cmp-pinned-last' : 'cmp-pinned') : '';
+    const idxLabel = isPinned ? '📌' : (++normIdx);
+    html += `<tr class="${{rowCls}}"><td class="text-center">${{idxLabel}}</td>`;
     cols.forEach(c => {{
+      const isBest = isPinned && bestMap[c.k] !== undefined && Math.abs(Number(r[c.k] ?? 0) - bestMap[c.k]) < 1e-9;
+      const bestCls = isBest ? ' cmp-best' : '';
       if (c.isPlayer) {{
+        const chk = `<input type="checkbox" class="cmp-chk" data-p="${{escHtml(r.Zawodnik)}}" ${{isPinned ? 'checked' : ''}} title="Przypnij u góry do porównania" onclick="event.stopPropagation(); toggleCmpPlayer(this.dataset.p)">`;
         const dot = statusDotHtml(r.status, r.chance, r.news);
         const mine = mySquadSet.has(r.Zawodnik)
           ? `<span class="tag-icon" title="Ten zawodnik jest w Twoim składzie w Planerze">👕</span>`
@@ -2146,17 +2317,17 @@ function renderKokpit() {{
         const inBtn = (!mySquadSet.has(r.Zawodnik) && !myTargetsSet.has(r.Zawodnik))
           ? `<button class="btn-mini-in" data-p="${{escHtml(r.Zawodnik)}}" title="Dodaj do Celów IN w Planerze" onclick="event.stopPropagation(); addTargetFromKokpit(this.dataset.p)">+</button>`
           : (myTargetsSet.has(r.Zawodnik) ? `<span class="tag-icon" title="Już na liście Celów IN w Planerze">🎯IN</span>` : '');
-        html += `<td class="${{c.cls}}">${{dot}}${{escHtml(r.Zawodnik)}}${{mine}}${{penTag}}${{spTag}}${{inBtn}}</td>`;
+        html += `<td class="${{c.cls}}">${{chk}}${{dot}}${{escHtml(r.Zawodnik)}}${{mine}}${{penTag}}${{spTag}}${{inBtn}}</td>`;
       }} else if (c.isXpts1) {{
         const note = r.chance < 100 ? `Uwzględniono flagę dostępności: ${{r.chance}}%` : `xMins bazowe: ${{r.xMins}} min`;
         const tipHtml = encodeURIComponent(buildXptsReceiptHtml(r.xPts_GW_Brk, `${{r.Zawodnik}} — ${{rollingGWs[0]}} (${{r.m1.text || 'BLANK'}})`, r.xPts_GW, note, r.xPts_GW_SD));
-        html += `<td class="xpts-cell" data-tip-html="${{tipHtml}}" onclick="event.stopPropagation(); toggleInlineTip(this)" onmouseenter="showInlineTip(this)" onmouseleave="hideTip()">${{r.xPts_GW.toFixed(2)}}</td>`;
+        html += `<td class="xpts-cell${{bestCls}}" data-tip-html="${{tipHtml}}" onclick="event.stopPropagation(); toggleInlineTip(this)" onmouseenter="showInlineTip(this)" onmouseleave="hideTip()">${{r.xPts_GW.toFixed(2)}}</td>`;
       }} else if (c.isXpts6) {{
         const tipHtml = encodeURIComponent(buildXpts6Html(r.xPts_6_List, r.Zawodnik, r.xPts_6GW));
-        html += `<td class="xpts-cell" data-tip-html="${{tipHtml}}" onclick="event.stopPropagation(); toggleInlineTip(this)" onmouseenter="showInlineTip(this)" onmouseleave="hideTip()">${{r.xPts_6GW.toFixed(2)}}</td>`;
+        html += `<td class="xpts-cell${{bestCls}}" data-tip-html="${{tipHtml}}" onclick="event.stopPropagation(); toggleInlineTip(this)" onmouseenter="showInlineTip(this)" onmouseleave="hideTip()">${{r.xPts_6GW.toFixed(2)}}</td>`;
       }} else if (c.isDC) {{
         const hi = (r.Pozycja === 'DEF' && r.DefCon90 >= 10) || ((r.Pozycja === 'MID' || r.Pozycja === 'FWD') && r.DefCon90 >= 12);
-        html += `<td class="${{hi ? 'dc-hi' : ''}}">${{Number(r.DefCon90).toFixed(1)}}</td>`;
+        html += `<td class="${{hi ? 'dc-hi' : ''}}${{bestCls}}">${{Number(r.DefCon90).toFixed(1)}}</td>`;
       }} else if (c.isFix) {{
         const fx = r[c.k];
         html += `<td class="fdr-${{fx.fdr}}" title="Prognoza w tym meczu: ${{Number(fx.xp || 0).toFixed(2)}} xPts">${{fx.text}}</td>`;
@@ -2164,13 +2335,13 @@ function renderKokpit() {{
         html += `<td class="scen-${{r.Szyfr}}">${{r.Scenariusz}}</td>`;
       }} else if (c.isL5Trend) {{
         const tip = `Sezon xGI90: ${{r.xGI90.toFixed(2)}} | Ostatnie 5 GW xGI90: ${{r.xGI90_L5.toFixed(2)}} (${{r.Min_L5}} min)`;
-        html += `<td class="trend-${{r.Trend_Code}}" title="${{tip}}">${{r.xGI90_L5.toFixed(2)}} ${{r.Trend_Icon}}</td>`;
+        html += `<td class="trend-${{r.Trend_Code}}${{bestCls}}" title="${{tip}}">${{r.xGI90_L5.toFixed(2)}} ${{r.Trend_Icon}}</td>`;
       }} else if (c.isMinL5) {{
         const warnCls = r.Min_L5 < 175 ? 'min-warn' : 'l5-col';
-        html += `<td class="${{warnCls}}" title="Suma minut w ostatnich 5 GW (${{Math.round(r.Min_L5/5)}} min/mecz)">${{r.Min_L5}}</td>`;
+        html += `<td class="${{warnCls}}${{bestCls}}" title="Suma minut w ostatnich 5 GW (${{Math.round(r.Min_L5/5)}} min/mecz)">${{r.Min_L5}}</td>`;
       }} else {{
         const raw = getKokpitSortValue(r, c.k);
-        html += `<td class="${{c.cls || ''}}">${{escHtml(c.fmt ? c.fmt(raw) : raw)}}</td>`;
+        html += `<td class="${{c.cls || ''}}${{bestCls}}">${{escHtml(c.fmt ? c.fmt(raw) : raw)}}</td>`;
       }}
     }});
     html += '</tr>';
@@ -2866,7 +3037,123 @@ renderPlayers();
 renderFDR();
 renderKokpit();
 renderScanner();
+// ============================================================================
+// 7. SKANER BUK
+// ============================================================================
+function renderBuk() {{
+  const q = normStr(document.getElementById('bSearch').value);
+  const qAlt = q.replace(/dj/g, 'd');
+  const minM = parseInt(document.getElementById('bMinMins').value, 10) || 90;
+  const onlySetup = document.getElementById('bOnlySetup').checked;
+  const showDef = document.getElementById('bShowDef').checked;
+  const hideInj = document.getElementById('bHideInj').checked;
+
+  const mySquadSet = getMySquadSet();
+  const myTargetsSet = getMyTargetsSet();
+
+  let rows = dataBuk.filter(r => {{
+    if (!showDef && r.Pozycja === 'DEF') return false;
+    if (r.Minuty < minM) return false;
+    if (hideInj && (r.chance === 0 || r.status === 'u')) return false;
+    if (onlySetup && r.Setup_Rank === 0) return false;
+    if (q) {{
+      const np = normStr(r.Zawodnik);
+      const nk = normStr(r.Klub);
+      if (!np.includes(q) && !np.includes(qAlt) && !nk.includes(q)) return false;
+    }}
+    return true;
+  }});
+
+  rows.sort((a, b) => {{
+    const primary = cmpVal(a[bSort.col], b[bSort.col], bSort.asc);
+    if (primary !== 0) return primary;
+    return cmpVal(a.P_Goal, b.P_Goal, false) || cmpVal(a.Def_90, b.Def_90, false);
+  }});
+
+  const fireCnt = rows.filter(r => r.Setup_Rank === 2).length;
+  const nearCnt = rows.filter(r => r.Setup_Rank === 1).length;
+  document.getElementById('bCount').innerText = `Wyniki: ${{rows.length}} (🔥 ${{fireCnt}} · ⚡ ${{nearCnt}})`;
+
+  const cols = [
+    {{ k: 'Zawodnik', lbl: 'Zawodnik', cls: 'text-left sticky-col', isPlayer: true }},
+    {{ k: 'Klub', lbl: 'Klub', cls: 'text-left' }},
+    {{ k: 'Pozycja', lbl: 'Poz', cls: 'text-center' }},
+    {{ k: 'Mecz', lbl: `Mecz (GW${{nextGwNum}})`, isFix: true }},
+    {{ k: 'Minuty', lbl: 'Min' }},
+    {{ k: 'Min_L5', lbl: 'Min L5', thCls: 'l5-hdr', isMinL5: true }},
+    {{ k: 'xG_L5', lbl: 'xG L5', thCls: 'l5-hdr', cls: 'l5-col', fmt: v => Number(v).toFixed(2) }},
+    {{ k: 'xG', lbl: 'xG', fmt: v => Number(v).toFixed(2) }},
+    {{ k: 'G', lbl: 'Gole' }},
+    {{ k: 'xG90', lbl: 'xG/90', fmt: v => Number(v).toFixed(2) }},
+    {{ k: 'Def_90', lbl: 'Niedobór/90', isDef90: true, tip: 'B_DEF90' }},
+    {{ k: 'Def_Tot', lbl: 'Niedobór (sez.)', isDefTot: true, tip: 'B_DEFTOT' }},
+    {{ k: 'xGC_Opp', lbl: 'xGC Rywala', isXgc: true, tip: 'B_XGC' }},
+    {{ k: 'PPDA_Opp', lbl: 'PPDA Rywala', isPpda: true, tip: 'B_PPDA' }},
+    {{ k: 'P_Goal', lbl: 'Szansa na gola', thCls: 'xpts-hdr', isPGoal: true, tip: 'B_PGOAL' }},
+    {{ k: 'Fair_Odds', lbl: 'Kurs fair', thCls: 'xpts-hdr', isOdds: true, tip: 'B_ODDS' }},
+    {{ k: 'Setup_Rank', lbl: 'Setup BUK', isSetup: true, tip: 'B_SETUP' }}
+  ];
+
+  let html = '<thead><tr><th>#</th>' + cols.map(c => {{
+    const sticky = c.k === 'Zawodnik' ? 'sticky-col' : '';
+    const extraTh = c.thCls || '';
+    return `<th class="${{sticky}} ${{extraTh}}" onclick="sortBuk('${{c.k}}')">${{c.lbl}}${{tipIcon(c.tip)}} ${{bSort.col===c.k ? (bSort.asc?'▲':'▼') : ''}}</th>`;
+  }}).join('') + '</tr></thead><tbody>';
+
+  if (!rows.length) {{
+    html += `<tr><td colspan="${{cols.length + 1}}" class="text-center" style="padding:18px; color:#666;">Brak zawodników spełniających wybrane filtry (spróbuj odznaczyć „Tylko 🔥 / ⚡” lub zmniejszyć Min. minuty).</td></tr>`;
+  }} else {{
+    rows.forEach((r, idx) => {{
+      html += `<tr><td class="text-center">${{idx + 1}}</td>`;
+      cols.forEach(c => {{
+        if (c.isPlayer) {{
+          const dot = statusDotHtml(r.status, r.chance, r.news);
+          const mine = mySquadSet.has(r.Zawodnik) ? `<span class="tag-icon" title="W Twoim składzie w Planerze">👕</span>` : '';
+          const penTag = r.is_pen ? `<span class="tag-icon" title="1. wykonawca rzutów karnych (FPL API)">🎯</span>` : '';
+          const inBtn = (!mySquadSet.has(r.Zawodnik) && !myTargetsSet.has(r.Zawodnik))
+            ? `<button class="btn-mini-in" data-p="${{escHtml(r.Zawodnik)}}" title="Dodaj do Celów IN w Planerze" onclick="event.stopPropagation(); addTargetFromKokpit(this.dataset.p); renderBuk();">+</button>`
+            : '';
+          html += `<td class="${{c.cls}}">${{dot}}${{escHtml(r.Zawodnik)}}${{mine}}${{penTag}}${{inBtn}}</td>`;
+        }} else if (c.isFix) {{
+          html += `<td class="fdr-${{r.FDR_Atk}}">${{escHtml(r.Mecz)}}</td>`;
+        }} else if (c.isMinL5) {{
+          const cls = r.Min_L5 < 175 ? 'min-warn' : 'l5-col';
+          html += `<td class="${{cls}}">${{r.Min_L5}}</td>`;
+        }} else if (c.isDef90) {{
+          const cls = r.Def_90 >= 0.25 ? 'buk-fire' : (r.Def_90 >= 0.15 ? 'buk-pos' : (r.Def_90 < 0 ? 'buk-neg' : ''));
+          const sign = r.Def_90 > 0 ? '+' : '';
+          html += `<td class="${{cls}}" style="text-align:right !important;">${{sign}}${{Number(r.Def_90).toFixed(2)}}</td>`;
+        }} else if (c.isDefTot) {{
+          const cls = r.Def_Tot >= 1.5 ? 'buk-pos' : (r.Def_Tot < 0 ? 'buk-neg' : '');
+          const sign = r.Def_Tot > 0 ? '+' : '';
+          html += `<td class="${{cls}}">${{sign}}${{Number(r.Def_Tot).toFixed(2)}}</td>`;
+        }} else if (c.isXgc) {{
+          const cls = r.xGC_Opp > medXgc ? 'buk-pos' : '';
+          html += `<td class="${{cls}}">${{Number(r.xGC_Opp).toFixed(2)}}</td>`;
+        }} else if (c.isPpda) {{
+          const cls = (r.PPDA_Opp > 0 && r.PPDA_Opp < medPpda) ? 'buk-pos' : '';
+          html += `<td class="${{cls}}">${{r.PPDA_Opp > 0 ? Number(r.PPDA_Opp).toFixed(2) : '—'}}</td>`;
+        }} else if (c.isPGoal) {{
+          html += `<td class="buk-odds">${{Number(r.P_Goal).toFixed(1)}}%</td>`;
+        }} else if (c.isOdds) {{
+          html += `<td class="buk-odds">${{r.Fair_Odds > 0 ? Number(r.Fair_Odds).toFixed(2) : '—'}}</td>`;
+        }} else if (c.isSetup) {{
+          const cls = r.Setup_Rank === 2 ? 'buk-fire' : (r.Setup_Rank === 1 ? 'buk-near' : 'text-left');
+          html += `<td class="${{cls}}">${{r.Setup || '—'}}</td>`;
+        }} else {{
+          const val = c.fmt ? c.fmt(r[c.k]) : r[c.k];
+          html += `<td class="${{c.cls || ''}}">${{escHtml(val)}}</td>`;
+        }}
+      }});
+      html += '</tr>';
+    }});
+  }}
+  document.getElementById('tbl-buk').innerHTML = html + '</tbody>';
+}}
+function sortBuk(c) {{ bSort = {{ col: c, asc: bSort.col === c ? !bSort.asc : (c === 'Fair_Odds' || c === 'PPDA_Opp') }}; renderBuk(); }}
+
 renderPlaner();
+renderBuk();
 </script>
 </body>
 </html>
