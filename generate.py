@@ -1344,6 +1344,22 @@ html_app = f"""<!DOCTYPE html>
   .buk-pos {{ background-color: #e3f5e8 !important; color: #0f5132 !important; font-weight: 700; }}
   .buk-neg {{ color: #991b1b; }}
   .buk-odds {{ font-weight: 700; color: #0b4a7d; background-color: #eef6fc !important; }}
+  .rep-bar {{
+    padding: 9px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    background: #f8faf9; border-bottom: 1px solid #e0e0e0; font-size: 12.5px;
+  }}
+  .rep-bank-in {{
+    width: 62px; padding: 3px 6px; border: 1px solid #aaa; border-radius: 4px;
+    font-size: 12.5px; font-weight: 700; text-align: center; background: #fff;
+  }}
+  .rep-budget-pill {{
+    background: #e6f4ec; color: #0f5132; border: 1px solid #a7d7bc;
+    padding: 3px 9px; border-radius: 4px; font-weight: 700;
+  }}
+  .rep-delta-pos {{ color: #0f5132; font-weight: 700; background: #e6f6ec !important; }}
+  .rep-delta-neg {{ color: #842029; font-weight: 600; }}
+  .rep-diff-save {{ color: #0f5132; font-weight: 600; }}
+  .rep-diff-add {{ color: #b45309; font-weight: 600; }}
 </style>
 </head>
 <body>
@@ -1513,7 +1529,7 @@ html_app = f"""<!DOCTYPE html>
           </div>
           <div style="overflow-x:auto;"><table class="excel-table" id="tbl-planer-main"></table></div>
         </div>
-
+<div class="planer-card" id="repCard"></div>
         <div class="planer-card">
           <div class="planer-card-hdr">
             <span>⚽ TABELA 2: PRZYMIARKA SKŁADU NA WYBRANĄ KOLEJKĘ (Wyjściowa 11 i Ławka)</span>
@@ -2793,7 +2809,9 @@ function buildPlanerRowsHtml(section) {{
     const gwField = isSquad ? 'outGw' : 'inGw';
     const gwVal = escHtml(r[gwField] || '');
     const gwPrefix = isSquad ? 'OUT' : 'IN';
-    const extraBtn = !isSquad ? `<button class="act-btn" title="Przenieś do właściwej strefy w składzie" onclick="promoteTargetToSquad(${{idx}})">⬆️</button> ` : '';
+    const extraBtn = !isSquad
+      ? `<button class="act-btn" title="Przenieś do właściwej strefy w składzie" onclick="promoteTargetToSquad(${{idx}})">⬆️</button> `
+      : (pInfo ? `<button class="act-btn ${{repTargetPlayer === pInfo.player ? 'primary' : ''}}" data-p="${{escHtml(pInfo.player)}}" title="Znajdź zamiennika za tego gracza" onclick="openReplacer(this.dataset.p)">🔄</button> ` : '');
 
     html += `
       <td class="${{dec.cls}}" title="${{escHtml(dec.tip)}}">${{dec.text}}</td>
@@ -3026,8 +3044,224 @@ function renderLineupTables() {{
   `;
 }}
 
+let repTargetPlayer = null;
+let repBank = 0.0;
+
+function openReplacer(playerName) {{
+  if (repTargetPlayer === playerName) {{
+    closeReplacer();
+    return;
+  }}
+  repTargetPlayer = playerName;
+  repBank = 0.0;
+  renderPlaner();
+  const card = document.getElementById('repCard');
+  if (card) card.scrollIntoView({{ behavior: 'smooth', block: 'nearest' }});
+}}
+
+function closeReplacer() {{
+  repTargetPlayer = null;
+  repBank = 0.0;
+  renderPlaner();
+}}
+
+function adjustRepBank(delta) {{
+  repBank = Math.round((repBank + delta) * 10) / 10;
+  renderReplacer();
+}}
+
+function setRepBank(val) {{
+  const num = parseFloat(String(val).replace(',', '.'));
+  repBank = isNaN(num) ? 0.0 : Math.round(num * 10) / 10;
+  renderReplacer();
+}}
+
+function resetRepBank() {{
+  repBank = 0.0;
+  renderReplacer();
+}}
+
+function getWindowXpts(playerName, startGw, count) {{
+  let sum = 0.0;
+  for (let i = 0; i < count; i++) {{
+    const gw = startGw + i;
+    if (gw > 38) break;
+    sum += getPlayerGwXptsObj(playerName, gw).t;
+  }}
+  return sum;
+}}
+
+function planReplaceTarget(newPlayer, startGw) {{
+  if (!newPlayer) return;
+  const sqRow = planerState.squad.find(r => r.player === repTargetPlayer);
+  if (sqRow && !sqRow.outGw) sqRow.outGw = String(startGw);
+  const already = planerState.targets.some(r => r.player === newPlayer);
+  if (!already) {{
+    planerState.targets.push({{ player: newPlayer, status: '', inGw: String(startGw) }});
+  }}
+  savePlanerState();
+  renderPlaner();
+  renderKokpit();
+  if (typeof renderBuk === 'function') renderBuk();
+  showToast(`🎯 Zaplanowano: ${{repTargetPlayer}} OUT → ${{newPlayer}} IN (GW${{startGw}})`);
+}}
+
+function executeReplaceInSquad(newPlayer) {{
+  if (!newPlayer || !repTargetPlayer) return;
+  const sqRow = planerState.squad.find(r => r.player === repTargetPlayer);
+  if (!sqRow) return;
+  const oldName = repTargetPlayer;
+  sqRow.player = newPlayer;
+  sqRow.outGw = '';
+  planerState.targets = planerState.targets.filter(r => r.player !== newPlayer);
+  sortSquadByPosition();
+  lastPlacedPlayer = newPlayer;
+  repTargetPlayer = null;
+  repBank = 0.0;
+  savePlanerState();
+  renderPlaner();
+  renderKokpit();
+  if (typeof renderBuk === 'function') renderBuk();
+  showToast(`🔁 Podmieniono w składzie: ${{oldName}} → ${{newPlayer}}`);
+}}
+
+function renderReplacer() {{
+  const card = document.getElementById('repCard');
+  if (!card) return;
+
+  if (!repTargetPlayer) {{
+    card.innerHTML = `
+      <div class="planer-card-hdr" style="border-bottom:none;">
+        <span>🔄 PROPOZYCJE ZAMIENNIKÓW</span>
+        <span style="font-weight:400; font-size:12px; color:#555;">Kliknij <b>🔄</b> przy zawodniku w Tabeli 1, aby zobaczyć propozycje na zamianę</span>
+      </div>`;
+    return;
+  }}
+
+  const sqRow = planerState.squad.find(r => r.player === repTargetPlayer);
+  const sellInfo = findExactPlayer(repTargetPlayer);
+  if (!sqRow || !sellInfo) {{
+    repTargetPlayer = null;
+    renderReplacer();
+    return;
+  }}
+
+  const parsedOut = parseInt(sqRow.outGw, 10);
+  const startGw = (!isNaN(parsedOut) && planerGWs.includes(parsedOut)) ? parsedOut : (planerGWs[0] || nextGwNum);
+  const winGws = planerGWs.filter(g => g >= startGw).slice(0, 6);
+  const show4Gws = winGws.slice(0, 4);
+
+  const sellX6 = getWindowXpts(sellInfo.player, startGw, winGws.length);
+  const maxBudget = Math.max(3.8, Math.round((sellInfo.Cena + repBank) * 10) / 10);
+
+  const mySquadSet = getMySquadSet();
+  const myTargetsSet = getMyTargetsSet();
+  const clubCounts = {{}};
+  planerState.squad.forEach(r => {{
+    if (r.player === sellInfo.player) return;
+    const info = findExactPlayer(r.player);
+    if (info) clubCounts[info.team_short] = (clubCounts[info.team_short] || 0) + 1;
+  }});
+
+  const cands = dataKokpit
+    .filter(k => {{
+      if (k.Pozycja !== sellInfo.Pozycja) return false;
+      if (k.Zawodnik === sellInfo.player || mySquadSet.has(k.Zawodnik)) return false;
+      if (k.chance === 0 || k.status === 'u') return false;
+      if (k.Cena > maxBudget + 0.001) return false;
+      const cat = findExactPlayer(k.Zawodnik);
+      const tShort = cat ? cat.team_short : '';
+      if (tShort && (clubCounts[tShort] || 0) >= 3) return false;
+      return true;
+    }})
+    .map(k => {{
+      const cat = findExactPlayer(k.Zawodnik);
+      const tShort = cat ? cat.team_short : k.Klub.slice(0, 3).toUpperCase();
+      const x1 = getPlayerGwXptsObj(k.Zawodnik, startGw).t;
+      const x6 = getWindowXpts(k.Zawodnik, startGw, winGws.length);
+      return {{
+        player: k.Zawodnik, team_short: tShort, pos: k.Pozycja, price: k.Cena,
+        status: k.status, chance: k.chance, news: k.news, is_pen: k.is_pen,
+        x1, x6, delta: x6 - sellX6, priceDiff: Math.round((k.Cena - sellInfo.Cena) * 10) / 10
+      }};
+    }})
+    .sort((a, b) => b.x6 - a.x6 || a.price - b.price)
+    .slice(0, 8);
+
+  const gwHdrs = show4Gws.map(g => `<th>GW${{g}}</th>`).join('');
+  let rowsHtml = '';
+  if (!cands.length) {{
+    rowsHtml = `<tr><td colspan="${{8 + show4Gws.length}}" class="text-center" style="padding:16px; color:#666;">Brak zdrowych zamienników na pozycji <b>${{sellInfo.Pozycja}}</b> do £${{maxBudget.toFixed(1)}}m (spróbuj dodać +0.5 lub +1.0 z banku).</td></tr>`;
+  }} else {{
+    cands.forEach((c, i) => {{
+      const dot = statusDotHtml(c.status, c.chance, c.news);
+      const pen = c.is_pen ? `<span class="tag-icon" title="1. wykonawca rzutów karnych">🎯</span>` : '';
+      const diffTxt = c.priceDiff === 0 ? '±0.0' : (c.priceDiff < 0 ? `-${{Math.abs(c.priceDiff).toFixed(1)}}` : `+${{c.priceDiff.toFixed(1)}}`);
+      const diffCls = c.priceDiff < 0 ? 'rep-diff-save' : (c.priceDiff > 0 ? 'rep-diff-add' : '');
+      const deltaTxt = (c.delta >= 0 ? '+' : '') + c.delta.toFixed(1);
+      const deltaCls = c.delta > 0.05 ? 'rep-delta-pos' : (c.delta < -0.05 ? 'rep-delta-neg' : '');
+      const fxCells = show4Gws.map(g => {{
+        const fx = getPosFixture(c.team_short, c.pos, g);
+        return `<td class="fdr-${{fx.fdr}}">${{fx.text}}</td>`;
+      }}).join('');
+      const inLbl = myTargetsSet.has(c.player) ? '✓ Cel IN' : '+ Cel IN';
+      rowsHtml += `<tr>
+        <td class="text-center">${{i + 1}}</td>
+        <td class="text-left">${{dot}}<b>${{escHtml(c.player)}}</b>${{pen}}</td>
+        <td class="text-center"><b>${{c.team_short}}</b></td>
+        <td>£${{c.price.toFixed(1)}}</td>
+        <td class="text-center ${{diffCls}}">${{diffTxt}}</td>
+        ${{fxCells}}
+        <td>${{c.x1.toFixed(2)}}</td>
+        <td class="xpts-cell" style="cursor:default; text-decoration:none;">${{c.x6.toFixed(1)}}</td>
+        <td class="${{deltaCls}}">${{deltaTxt}}</td>
+        <td class="text-center">
+          <button class="act-btn" data-p="${{escHtml(c.player)}}" onclick="planReplaceTarget(this.dataset.p, ${{startGw}})" title="Dodaj do Celów IN i ustaw OUT w GW${{startGw}}">${{inLbl}}</button>
+          <button class="act-btn primary" data-p="${{escHtml(c.player)}}" onclick="executeReplaceInSquad(this.dataset.p)" title="Podmień od razu w składzie">Podmień</button>
+        </td>
+      </tr>`;
+    }});
+  }}
+
+  const bankSign = repBank >= 0 ? '+' : '';
+  card.innerHTML = `
+    <div class="planer-card-hdr">
+      <span>🔄 Zamiennik za: <u>${{escHtml(sellInfo.player)}}</u> (${{sellInfo.team_short}} · ${{sellInfo.Pozycja}} · £${{sellInfo.Cena.toFixed(1)}}m · xPts ${{winGws.length}}GW: ${{sellX6.toFixed(1)}})</span>
+      <button class="act-btn" onclick="closeReplacer()">✕ Zamknij</button>
+    </div>
+    <div class="rep-bar">
+      <b>Dodaj z banku (£):</b>
+      <button class="act-btn" onclick="adjustRepBank(-0.5)">-0.5</button>
+      <input class="rep-bank-in" type="number" step="0.1" value="${{repBank.toFixed(1)}}" onchange="setRepBank(this.value)">
+      <button class="act-btn" onclick="adjustRepBank(0.5)">+0.5</button>
+      <button class="act-btn" onclick="adjustRepBank(1.0)">+1.0</button>
+      <button class="act-btn" onclick="adjustRepBank(2.0)">+2.0</button>
+      ${{repBank !== 0 ? `<button class="act-btn danger" onclick="resetRepBank()">0.0</button>` : ''}}
+      <span class="rep-budget-pill">Maks. cena: £${{maxBudget.toFixed(1)}}m (${{bankSign}}${{repBank.toFixed(1)}}m)</span>
+      <span style="margin-left:auto; font-size:11.5px; color:#555;">Start od GW${{startGw}} · bez kontuzji 0% i z limitem 3/klub</span>
+    </div>
+    <div style="overflow-x:auto;">
+      <table class="excel-table">
+        <thead><tr>
+          <th>#</th>
+          <th>Proponowany zawodnik</th>
+          <th>Klub</th>
+          <th>Cena</th>
+          <th>Różnica</th>
+          ${{gwHdrs}}
+          <th class="xpts-hdr">xPts GW${{startGw}}</th>
+          <th class="xpts-hdr">xPts ${{winGws.length}}GW</th>
+          <th class="xpts-hdr">Zysk (Δ)</th>
+          <th>Akcja</th>
+        </tr></thead>
+        <tbody>${{rowsHtml}}</tbody>
+      </table>
+    </div>`;
+}}
+
 function renderPlaner() {{
   renderPlanerMainTable();
+  renderReplacer();
   renderLineupTables();
 }}
 
