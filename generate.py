@@ -1046,7 +1046,55 @@ for c in ['xG', 'NPxG', 'xA', 'xGChain', 'xG90', 'xA90', 'BPS90']:
     df_players_out[c] = df_players_out[c].round(2)
 df_players_out['DefCon90'] = df_players_out['DefCon90'].round(1)
 df_players_out['Cena'] = df_players_out['Cena'].round(1)
+# Rekalibracja FDR Atak (Taktyczne xGC90) i FDR Obrona (NPxG/90) do skali bazowej 1-4 (percentyle 20/30/30/20)
+import re as _re_fdr
 
+def _calc_q_fdr_1_4(series, higher_is_harder=True):
+    ranks = series.rank(ascending=higher_is_harder, method='average')
+    n = max(len(series), 1)
+    return [1 if r / n <= 0.20 else (2 if r / n <= 0.50 else (3 if r / n <= 0.80 else 4)) for r in ranks]
+
+_npxg90_s = df_pl_out['NPxG'] / df_pl_out['matches'].clip(lower=1)
+_fdr_atk_vals = _calc_q_fdr_1_4(df_pl_out['Taktyczne xGC90'], higher_is_harder=False)
+_fdr_def_vals = _calc_q_fdr_1_4(_npxg90_s, higher_is_harder=True)
+
+_short_fdr_atk = dict(zip(df_pl_out['Skrót'], _fdr_atk_vals))
+_short_fdr_def = dict(zip(df_pl_out['Skrót'], _fdr_def_vals))
+_team_fdr_atk = dict(zip(df_pl_out['team'], _fdr_atk_vals))
+_team_fdr_def = dict(zip(df_pl_out['team'], _fdr_def_vals))
+
+def _match_fdr_from_text(text, opp, ha, base_map):
+    pairs = _re_fdr.findall(r'([A-Z]{3})-([HA])', str(text or ''))
+    if not pairs and opp:
+        pairs = [(opp, ha)]
+    if not pairs:
+        return 0
+    vals = [min(5, base_map.get(o, 3) + (1 if h == 'A' else 0)) for o, h in pairs]
+    return int(round(sum(vals) / len(vals)))
+
+for _row in fdr_matrix:
+    if _row['Klub'] in _team_fdr_atk:
+        _row['FDR_Atak'] = _team_fdr_atk[_row['Klub']]
+        _row['FDR_Obrona'] = _team_fdr_def[_row['Klub']]
+    for _fx in _row.get('fixtures', []):
+        _fx['fdr_atk'] = _match_fdr_from_text(_fx.get('text'), _fx.get('opp'), _fx.get('ha'), _short_fdr_atk)
+        _fx['fdr_def'] = _match_fdr_from_text(_fx.get('text'), _fx.get('opp'), _fx.get('ha'), _short_fdr_def)
+
+for _sh, _gw_dict in team_fixtures_short.items():
+    for _gw_k, _fx in _gw_dict.items():
+        _fx['fdr_atk'] = _match_fdr_from_text(_fx.get('text'), _fx.get('opp'), _fx.get('ha'), _short_fdr_atk)
+        _fx['fdr_def'] = _match_fdr_from_text(_fx.get('text'), _fx.get('opp'), _fx.get('ha'), _short_fdr_def)
+
+for _kr in kokpit_rows:
+    _bmap = _short_fdr_atk if _kr.get('Pozycja') in ('MID', 'FWD') else _short_fdr_def
+    for _mi in ('m1', 'm2', 'm3', 'm4', 'm5', 'm6'):
+        _m = _kr.get(_mi)
+        if isinstance(_m, dict):
+            _m['fdr'] = _match_fdr_from_text(_m.get('text'), _m.get('opp'), _m.get('ha'), _bmap)
+
+if 'buk_rows' in globals():
+    for _br in buk_rows:
+        _br['FDR_Atk'] = _match_fdr_from_text(_br.get('Mecz'), '', '', _short_fdr_atk)
 json_pl = df_pl_out.to_json(orient='records')
 json_players = df_players_out.to_json(orient='records')
 json_catalog = df_all_catalog.to_json(orient='records')
@@ -1657,8 +1705,8 @@ const TIPS = {{
 
   // Zakładka 3: FDR
   FDR_ALL: {{ title: 'FDR Ogólny', body: 'Ogólna trudność rywala wyliczona z xGD i PPDA. <b>Im wyższa liczba (1–5), tym trudniejszy mecz</b> (na wyjeździe +1, maks. 5).' }},
-  FDR_ATK: {{ title: 'Trudność dla Ataku (MID / FWD)', body: 'Trudność meczu dla Twoich graczy ofensywnych na podstawie szczelności obrony rywala (NPxGA/mecz). <b>Im wyższa (1–5), tym trudniej o punkty w ataku.</b>' }},
-  FDR_DEF: {{ title: 'Trudność dla Obrony (DEF / GKP)', body: 'Trudność meczu dla Twoich obrońców i bramkarzy na podstawie siły ataku rywala (NPxG/mecz). <b>Im wyższa (1–5), tym trudniej o czyste konto.</b>' }},
+  FDR_ATK: {{ title: 'Trudność dla Ataku (MID / FWD)', body: 'Trudność meczu dla Twoich graczy ofensywnych na podstawie <b>Taktycznego xGC90</b> rywala (xGA skorygowane o PPDA, skala bazowa 1–4 +1 na wyjeździe). <b>Im wyższa (1–5), tym trudniej o punkty w ataku.</b>' }},
+  FDR_DEF: {{ title: 'Trudność dla Obrony (DEF / GKP)', body: 'Trudność meczu dla Twoich obrońców i bramkarzy na podstawie <b>NPxG/mecz</b> rywala (skala bazowa 1–4 +1 na wyjeździe). <b>Im wyższa (1–5), tym trudniej o czyste konto.</b>' }},
 
   // Zakładka 4: Kokpit
   K_XMINS: {{ title: 'xMins (Przewidywane minuty)', body: 'Oczekiwana liczba minut na mecz (miks sezonu i L5 z ochroną pewniaków wracających po krótkiej pauzie). Wyznacza szanse na 1 pkt za grę, 2 pkt za ≥60 min oraz skaluje statystyki.' }},
