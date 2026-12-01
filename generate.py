@@ -1736,7 +1736,7 @@ const TIPS = {{
 
   // Zakładka 6: Planer
   PLR_STATUS: {{ title: 'Status gracza w Planerze', body: '💎 Premium (bez alarmu sprzedaży), 🪵 Słup (tani rezerwowy, priorytet na ławkę w Auto-ławce), ♻️ Rotacja (oceniany pod kątem terminarza).' }},
-  PLR_DEC: {{ title: 'Decyzja (Alarm kalendarzowy)', body: 'Ostrzega przed serią 3 trudnych meczów pod rząd (FDR 4 lub 5 dopasowany do pozycji) w oknie 12 GW.' }},
+  PLR_DEC: {{ title: 'Decyzja (Alarm xPts i kontuzji)', body: 'Sprawdza dostępność (0%) oraz sumę <b>xPts</b> gracza w oknie <b>4 kolejnych kolejek</b>. Alarm zapala się przy spadku poniżej <b>12.0 pkt</b> (GKP/DEF) lub <b>14.0 pkt</b> (MID/FWD).' }},
   PLR_OUTIN: {{ title: 'Kolumna OUT / IN', body: 'Wpisz numer kolejki sprzedaży (OUT) lub zakupu (IN). Kliknięcie kafelka meczu sadza gracza na ławce (Ł).' }},
   PLR_AUTO: {{ title: '⚡ Auto-ławka (po xPts)', body: 'Automatycznie wybiera optymalną wyjściową 11 na wybraną kolejkę pod <b>najwyższą sumę xPts</b> (z zachowaniem legalnej formacji FPL, sadzając najpierw graczy ze statusem 🪵 Słup i kontuzjowanych 0%).' }},
 
@@ -2671,20 +2671,40 @@ function getPosFixture(teamShort, pos, gw) {{
 
 function calcPlanerDecision(row, pInfo, isSquad) {{
   if (!row.player || !row.player.trim()) return {{ text: '', cls: '', tip: '' }};
-  if (row.status === '💎 Premium') return {{ text: 'Trzymaj (Premium)', cls: 'dec-hold', tip: 'Status Premium' }};
-  if (isSquad && row.status === '🪵 Słup') return {{ text: 'Trzymaj (Słup na ławce)', cls: 'dec-hold', tip: 'Status Słup na ławce' }};
   if (!pInfo) return {{ text: 'Wybierz z listy', cls: '', tip: 'Wybierz poprawnego zawodnika z listy' }};
+  if (isSquad && row.status === '🪵 Słup') return {{ text: 'Trzymaj (Słup na ławce)', cls: 'dec-hold', tip: 'Status Słup na ławce' }};
+  if (pInfo.chance === 0 || pInfo.status === 'u') {{
+    return {{ text: '🚑 Kontuzja / 0%', cls: 'dec-now', tip: pInfo.news || 'Zawodnik niedostępny (0%)' }};
+  }}
+  if (row.status === '💎 Premium') return {{ text: 'Trzymaj (Premium)', cls: 'dec-hold', tip: 'Status Premium' }};
 
-  const fxs = planerGWs.map(gw => ({{ gw, ...getPosFixture(pInfo.team_short, pInfo.Pozycja, gw) }}));
-  for (let i = 0; i <= fxs.length - 3; i++) {{
-    if (fxs[i].fdr >= 4 && fxs[i+1].fdr >= 4 && fxs[i+2].fdr >= 4) {{
-      const reason = `3 trudne pod rząd: ${{fxs[i].text}}, ${{fxs[i+1].text}}, ${{fxs[i+2].text}}`;
-      if (i === 0) return {{ text: `🚨 Sprzedaj TERAZ (GW${{fxs[0].gw}})`, cls: 'dec-now', tip: reason }};
-      if (i === 1) return {{ text: `⏳ Sprzedaj przed GW${{fxs[1].gw}}`, cls: 'dec-soon', tip: reason }};
-      return {{ text: `📅 Wymień przed GW${{fxs[i].gw}}`, cls: 'dec-plan', tip: reason }};
+  const inGwNum = !isSquad ? parseInt(row.inGw, 10) : NaN;
+  let checkGws = (!isSquad && !isNaN(inGwNum)) ? planerGWs.filter(g => g >= inGwNum) : planerGWs;
+  if (!checkGws.length) checkGws = planerGWs;
+
+  const winLen = Math.min(4, checkGws.length);
+  const baseCut = (pInfo.Pozycja === 'GKP' || pInfo.Pozycja === 'DEF') ? 12.0 : 14.0;
+  const cut = baseCut * (winLen / 4);
+
+  const gwsXp = checkGws.map(gw => ({{
+    gw,
+    xp: getPlayerGwXptsObj(pInfo.player, gw).t,
+    fx: getPosFixture(pInfo.team_short, pInfo.Pozycja, gw).text
+  }}));
+
+  for (let i = 0; i <= gwsXp.length - winLen; i++) {{
+    let sum = 0;
+    for (let j = 0; j < winLen; j++) sum += gwsXp[i + j].xp;
+    if (sum < cut) {{
+      const slice = gwsXp.slice(i, i + winLen);
+      const reason = `Słabe ${{winLen}} GW (${{sum.toFixed(1)}} < ${{cut.toFixed(1)}} xPts): ` +
+        slice.map(s => `GW${{s.gw}} ${{s.fx}} (${{s.xp.toFixed(1)}})`).join(', ');
+      if (i === 0) return {{ text: `🚨 Słabe ${{winLen}}GW TERAZ (${{sum.toFixed(1)}})`, cls: 'dec-now', tip: reason }};
+      if (i === 1) return {{ text: `⏳ Spadek xPts od GW${{gwsXp[1].gw}} (${{sum.toFixed(1)}})`, cls: 'dec-soon', tip: reason }};
+      return {{ text: `📅 Spadek xPts od GW${{gwsXp[i].gw}} (${{sum.toFixed(1)}})`, cls: 'dec-plan', tip: reason }};
     }}
   }}
-  return {{ text: '✅ Bezpieczny', cls: 'dec-ok', tip: 'Brak serii 3 trudnych meczów (>=4) w 12 GW' }};
+  return {{ text: '✅ Mocny', cls: 'dec-ok', tip: `W każdym oknie ${{winLen}} GW prognoza ≥ ${{cut.toFixed(1)}} xPts` }};
 }}
 
 function isBenchInGw(playerName, gw) {{
@@ -3218,7 +3238,6 @@ function renderReplacer() {{
   const parsedOut = parseInt(sqRow.outGw, 10);
   const startGw = (!isNaN(parsedOut) && planerGWs.includes(parsedOut)) ? parsedOut : (planerGWs[0] || nextGwNum);
   const winGws = planerGWs.filter(g => g >= startGw).slice(0, 6);
-  const show4Gws = winGws.slice(0, 4);
 
   const sellX6 = getWindowXpts(sellInfo.player, startGw, winGws.length);
   const maxBudget = Math.max(3.8, Math.round((sellInfo.Cena + repBank) * 10) / 10);
@@ -3248,22 +3267,21 @@ function renderReplacer() {{
     .map(k => {{
       const cat = findExactPlayer(k.Zawodnik);
       const tShort = cat ? cat.team_short : k.Klub.slice(0, 3).toUpperCase();
-      const x1 = getPlayerGwXptsObj(k.Zawodnik, startGw).t;
       const x6 = getWindowXpts(k.Zawodnik, startGw, winGws.length);
       return {{
         player: k.Zawodnik, team_short: tShort, pos: k.Pozycja, price: k.Cena,
         status: k.status, chance: k.chance, news: k.news, is_pen: k.is_pen,
         xMins: k.xMins, eo: k.Posiadanie, trendCode: k.Trend_Code, trendIcon: k.Trend_Icon, xgiL5: k.xGI90_L5,
-        x1, x6, delta: x6 - sellX6, priceDiff: Math.round((k.Cena - sellInfo.Cena) * 10) / 10
+        x6, delta: x6 - sellX6, priceDiff: Math.round((k.Cena - sellInfo.Cena) * 10) / 10
       }};
     }})
     .sort((a, b) => b.x6 - a.x6 || a.price - b.price)
     .slice(0, 8);
 
-  const gwHdrs = show4Gws.map(g => `<th>GW${{g}}</th>`).join('');
+  const gwHdrs = winGws.map(g => `<th class="xpts-hdr">GW${{g}}</th>`).join('');
   let rowsHtml = '';
   if (!cands.length) {{
-    rowsHtml = `<tr><td colspan="${{11 + show4Gws.length}}" class="text-center" style="padding:16px; color:#666;">Brak zamienników na pozycji <b>${{sellInfo.Pozycja}}</b> do £${{maxBudget.toFixed(1)}}m (spróbuj dodać +0.5 lub +1.0 z banku${{repOnly100 ? ' albo odznacz „Tylko 100% zdrowi”' : ''}}).</td></tr>`;
+    rowsHtml = `<tr><td colspan="${{10 + winGws.length}}" class="text-center" style="padding:16px; color:#666;">Brak zamienników na pozycji <b>${{sellInfo.Pozycja}}</b> do £${{maxBudget.toFixed(1)}}m (spróbuj dodać +0.5 lub +1.0 z banku${{repOnly100 ? ' albo odznacz „Tylko 100% zdrowi”' : ''}}).</td></tr>`;
   }} else {{
     cands.forEach((c, i) => {{
       const dot = statusDotHtml(c.status, c.chance, c.news);
@@ -3276,9 +3294,10 @@ function renderReplacer() {{
       const xmCls = c.xMins < 70 ? 'min-warn' : '';
       const deltaTxt = (c.delta >= 0 ? '+' : '') + c.delta.toFixed(1);
       const deltaCls = c.delta > 0.05 ? 'rep-delta-pos' : (c.delta < -0.05 ? 'rep-delta-neg' : '');
-      const fxCells = show4Gws.map(g => {{
+      const fxCells = winGws.map(g => {{
         const fx = getPosFixture(c.team_short, c.pos, g);
-        return `<td class="fdr-${{fx.fdr}}">${{fx.text}}</td>`;
+        const xp = getPlayerGwXptsObj(c.player, g).t;
+        return `<td class="${{xptsTierClass(xp)}}" title="${{escHtml(fx.text)}} · Prognoza: ${{xp.toFixed(2)}} xPts (FDR: ${{fx.fdr}})">${{xp.toFixed(1)}}</td>`;
       }}).join('');
       const inLbl = myTargetsSet.has(c.player) ? '✓ Cel IN' : '+ Cel IN';
       rowsHtml += `<tr>
@@ -3290,7 +3309,6 @@ function renderReplacer() {{
         <td class="text-center ${{xmCls}}" title="Oczekiwane minuty bazowe (xMins)">${{c.xMins}}</td>
         <td>${{Number(c.eo || 0).toFixed(1)}}%</td>
         ${{fxCells}}
-        <td>${{c.x1.toFixed(2)}}</td>
         <td class="xpts-cell" style="cursor:default; text-decoration:none;">${{c.x6.toFixed(1)}}</td>
         <td class="${{deltaCls}}">${{deltaTxt}}</td>
         <td class="text-center">
@@ -3317,7 +3335,7 @@ function renderReplacer() {{
       ${{repBank !== 0 ? `<button class="act-btn danger" onclick="resetRepBank()">0.0</button>` : ''}}
       <span class="rep-budget-pill">Maks. cena: £${{maxBudget.toFixed(1)}}m (${{bankSign}}${{repBank.toFixed(1)}}m)</span>
       <label style="cursor:pointer; margin-left:6px;"><input type="checkbox" ${{repOnly100 ? 'checked' : ''}} onchange="toggleRepOnly100(this.checked)"> Tylko 100% zdrowi</label>
-      <span style="margin-left:auto; font-size:11.5px; color:#555;">Start od GW${{startGw}} · aktywny limit 3/klub</span>
+      <span style="margin-left:auto; font-size:11.5px; color:#555;">Start od GW${{startGw}} · kafelki = xPts (najedź po rywala) · limit 3/klub</span>
     </div>
     <div style="overflow-x:auto;">
       <table class="excel-table">
@@ -3330,7 +3348,6 @@ function renderReplacer() {{
           <th title="Oczekiwane minuty bazowe">xM</th>
           <th title="Posiadanie w FPL (EO%)">EO%</th>
           ${{gwHdrs}}
-          <th class="xpts-hdr">xPts GW${{startGw}}</th>
           <th class="xpts-hdr">xPts ${{winGws.length}}GW</th>
           <th class="xpts-hdr">Zysk (Δ)</th>
           <th>Akcja</th>
