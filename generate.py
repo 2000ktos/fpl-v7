@@ -101,47 +101,86 @@ if curr_gw_id and curr_gw_id not in finished_gw_ids:
 
 base_l5_gws = finished_gw_ids[-5:] if finished_gw_ids else []
 live_l5_gws = (finished_gw_ids + [curr_gw_id])[-5:] if teams_played_curr_gw else base_l5_gws
-fetch_l5_gws = sorted(set(base_l5_gws).union(set(live_l5_gws)))
 l5_gws = live_l5_gws
+all_hist_gws = sorted(set(finished_gw_ids).union({curr_gw_id} if teams_played_curr_gw else set()))
 
 if teams_played_curr_gw:
     l5_label = f"GW{live_l5_gws[0]}–GW{live_l5_gws[-1]} (live)" if len(live_l5_gws) >= 2 else f"GW{live_l5_gws[0]} (live)"
 else:
     l5_label = f"GW{base_l5_gws[0]}–GW{base_l5_gws[-1]}" if len(base_l5_gws) >= 2 else (f"GW{base_l5_gws[0]}" if base_l5_gws else "Brak")
-print(f"2/5 Pobieranie formy L5 ({l5_label} — {len(fetch_l5_gws)} kolejek z API)...")
+print(f"2/5 Pobieranie historii meczowej ({len(all_hist_gws)} kolejek z API, okno L5: {l5_label})...")
 
 gw_live_raw = {}
-for gw_id in fetch_l5_gws:
+sess = requests.Session()
+for gw_id in all_hist_gws:
     gw_live_raw[gw_id] = {}
     try:
-        r_live = requests.get(f"https://fantasy.premierleague.com/api/event/{gw_id}/live/", headers=headers, timeout=20)
+        r_live = sess.get(f"https://fantasy.premierleague.com/api/event/{gw_id}/live/", headers=headers, timeout=20)
         r_live.raise_for_status()
         for el in r_live.json().get('elements', []):
             eid = int(el['id'])
             st = el.get('stats', {})
-            gw_live_raw[gw_id][eid] = (
-                int(st.get('minutes', 0) or 0),
-                float(st.get('expected_goals', 0.0) or 0.0),
-                float(st.get('expected_assists', 0.0) or 0.0),
-            )
+            dc_val = st.get('defensive_contribution', None)
+            if dc_val is None:
+                dc_val = (
+                    int(st.get('clearances_blocks_interceptions', 0) or 0)
+                    + int(st.get('tackles', 0) or 0)
+                    + int(st.get('recoveries', 0) or 0)
+                )
+            gw_live_raw[gw_id][eid] = {
+                'min': int(st.get('minutes', 0) or 0),
+                'xg': float(st.get('expected_goals', 0.0) or 0.0),
+                'xa': float(st.get('expected_assists', 0.0) or 0.0),
+                'pen_att': int(st.get('penalties_scored', 0) or 0) + int(st.get('penalties_missed', 0) or 0),
+                'dc': int(dc_val or 0),
+                'sv': int(st.get('saves', 0) or 0),
+                'bon': int(st.get('bonus', 0) or 0),
+                'yc': int(st.get('yellow_cards', 0) or 0),
+                'rc': int(st.get('red_cards', 0) or 0),
+            }
     except Exception as e:
-        print(f"Ostrzeżenie: nie udało się pobrać kolejki GW{gw_id} dla L5 ({e})")
+        print(f"Ostrzeżenie: nie udało się pobrać kolejki GW{gw_id} ({e})")
+
+fin_fix_all = fixtures_df[is_fin_l5 & fixtures_df['event'].notna()].copy()
+if not fin_fix_all.empty:
+    fin_fix_all['event'] = fin_fix_all['event'].astype(int)
+
+club_l5_matches = {}
+for tid_i in teams_df['id'].astype(int):
+    p_gws_t = live_l5_gws if tid_i in teams_played_curr_gw else base_l5_gws
+    if not p_gws_t or fin_fix_all.empty:
+        club_l5_matches[tid_i] = 0
+    else:
+        cnt_m = len(fin_fix_all[(fin_fix_all['event'].isin(p_gws_t)) & ((fin_fix_all['team_h'] == tid_i) | (fin_fix_all['team_a'] == tid_i))])
+        club_l5_matches[tid_i] = max(cnt_m, 1)
 
 l5_stats = {}
+player_gw_hist = {}
 eid_to_tid = dict(zip(elements_df['id'].astype(int), elements_df['team'].astype(int)))
 for eid, tid in eid_to_tid.items():
     p_gws = live_l5_gws if tid in teams_played_curr_gw else base_l5_gws
-    rec = {'min': 0, 'xg': 0.0, 'xa': 0.0, 'played': 0, 'last_min': 0}
+    rec = {'min': 0, 'xg': 0.0, 'xa': 0.0, 'played': 0, 'starts_l5': 0, 'subs_l5': 0, 'last_min': 0}
     for gw_id in p_gws:
-        m_gw, xg_gw, xa_gw = gw_live_raw.get(gw_id, {}).get(eid, (0, 0.0, 0.0))
+        g_rec = gw_live_raw.get(gw_id, {}).get(eid, {})
+        m_gw = g_rec.get('min', 0)
         rec['min'] += m_gw
-        rec['xg'] += xg_gw
-        rec['xa'] += xa_gw
+        rec['xg'] += g_rec.get('xg', 0.0)
+        rec['xa'] += g_rec.get('xa', 0.0)
         if m_gw > 0:
             rec['played'] += 1
+        if m_gw >= 46:
+            rec['starts_l5'] += 1
+        elif m_gw > 0:
+            rec['subs_l5'] += 1
         if gw_id == p_gws[-1]:
             rec['last_min'] = m_gw
     l5_stats[eid] = rec
+
+    hist_list = []
+    for gw_id in all_hist_gws:
+        if eid in gw_live_raw.get(gw_id, {}):
+            hist_list.append((gw_id, gw_live_raw[gw_id][eid]))
+    player_gw_hist[eid] = hist_list
 
 # ==============================================================================
 # 1. TABELA PIŁKARZY (z DefCon, Saves, Bonus, BPS, Kartkami, Statusami i SFG)
@@ -158,7 +197,17 @@ df_p['min'] = safe_num_col(elements_df, 'minutes', 0).astype(int)
 df_p['G'] = safe_num_col(elements_df, 'goals_scored', 0).astype(int)
 df_p['A'] = safe_num_col(elements_df, 'assists', 0).astype(int)
 df_p['xG'] = safe_num_col(elements_df, 'expected_goals', 0.0)
-df_p['NPxG'] = df_p['xG']
+pen_scored_col = safe_num_col(elements_df, 'penalties_scored', 0)
+pen_missed_col = safe_num_col(elements_df, 'penalties_missed', 0)
+pen_xG_est = (pen_scored_col + pen_missed_col) * 0.78
+if pen_scored_col.sum() == 0:
+    is_pen_tmp = (safe_num_col(elements_df, 'penalties_order', 0) == 1)
+    pen_xG_est = np.where(
+        is_pen_tmp,
+        np.minimum(df_p['xG'] * 0.45, (df_p['min'] / 90.0) * 0.14 * 0.78),
+        pen_missed_col * 0.78
+    )
+df_p['NPxG'] = np.maximum(0.0, df_p['xG'] - pen_xG_est)
 df_p['xA'] = safe_num_col(elements_df, 'expected_assists', 0.0)
 df_p['xGChain'] = (
     safe_num_col(elements_df, 'expected_goal_involvements', 0.0)
@@ -215,9 +264,12 @@ df_p['is_setp'] = ((cor_ord == 1) | (dfk_ord == 1)).astype(int)
 # Statystyki z ostatnich 5 kolejek (L5)
 df_p['min_l5'] = df_p['id'].map(lambda i: l5_stats.get(int(i), {}).get('min', 0)).astype(int)
 df_p['played_l5'] = df_p['id'].map(lambda i: l5_stats.get(int(i), {}).get('played', 0)).astype(int)
+df_p['starts_l5'] = df_p['id'].map(lambda i: l5_stats.get(int(i), {}).get('starts_l5', 0)).astype(int)
+df_p['subs_l5'] = df_p['id'].map(lambda i: l5_stats.get(int(i), {}).get('subs_l5', 0)).astype(int)
 df_p['last_min'] = df_p['id'].map(lambda i: l5_stats.get(int(i), {}).get('last_min', 0)).astype(int)
 df_p['xg_l5'] = df_p['id'].map(lambda i: l5_stats.get(int(i), {}).get('xg', 0.0)).astype(float)
 df_p['xa_l5'] = df_p['id'].map(lambda i: l5_stats.get(int(i), {}).get('xa', 0.0)).astype(float)
+df_p['club_l5_m'] = df_p['team_id'].map(lambda t: club_l5_matches.get(int(t), 0)).astype(int)
 
 df_players = df_p[df_p['min'] > 0].copy()
 max_price_slider = round(max(16.0, float(df_p['Cena'].max()) + 1.0), 1)
@@ -308,9 +360,31 @@ df_clubs = pd.DataFrame(clubs_rows).sort_values(
     by=['points', '_gd', 'goals'], ascending=[False, False, False]
 ).reset_index(drop=True)
 
-m_denom = df_clubs['matches'].replace(0, 1).astype(float)
-med_npxgc90 = float(np.median(df_clubs['NPxGA'] / m_denom))
-med_xg90 = float(np.median(df_clubs['xG'] / m_denom))
+club_max_mins = df_p.groupby('team')['min'].max().to_dict()
+for idx_c, row_c in df_clubs.iterrows():
+    t_nm = row_c['team']
+    m_cur = int(row_c['matches'])
+    m_from_mins = int(math.ceil(float(club_max_mins.get(t_nm, 0)) / 90.0))
+    if m_from_mins > m_cur:
+        df_clubs.at[idx_c, 'matches'] = m_from_mins
+
+total_club_matches = float(df_clubs['matches'].sum())
+DEFAULT_LEAGUE_XG90 = 1.42
+DEFAULT_LEAGUE_XGC90 = 1.42
+
+if total_club_matches > 0:
+    mean_xgc90 = float(df_clubs['xGA'].sum() / total_club_matches)
+    mean_xg90 = float(df_clubs['xG'].sum() / total_club_matches)
+    m_denom = df_clubs['matches'].replace(0, 1).astype(float)
+    med_npxgc90 = float(np.median(df_clubs['NPxGA'] / m_denom))
+    med_xg90 = float(np.median(df_clubs['xG'] / m_denom))
+else:
+    mean_xgc90 = DEFAULT_LEAGUE_XGC90
+    mean_xg90 = DEFAULT_LEAGUE_XG90
+    med_npxgc90 = DEFAULT_LEAGUE_XGC90
+    med_xg90 = DEFAULT_LEAGUE_XG90
+    m_denom = pd.Series(1.0, index=df_clubs.index)
+
 med_ppda = float(np.median(df_clubs['PPDA']))
 
 def calc_takt_xgc90(r):
@@ -372,7 +446,7 @@ short_to_matches = dict(zip(df_clubs['Skrót'], df_clubs['matches'].replace(0, 1
 short_to_ppda = dict(zip(df_clubs['Skrót'], df_clubs['PPDA']))
 team_to_xga = dict(zip(df_clubs['team'], df_clubs['xGA']))
 team_to_npxg = dict(zip(df_clubs['team'], df_clubs['NPxG']))
-team_to_matches = dict(zip(df_clubs['team'], df_clubs['matches'].replace(0, 1)))
+team_to_matches = dict(zip(df_clubs['team'], df_clubs['matches']))
 team_to_overall = dict(zip(df_clubs['team'], df_clubs['FDR']))
 team_to_atk = dict(zip(df_clubs['team'], df_clubs['FDR_Atak']))
 team_to_def = dict(zip(df_clubs['team'], df_clubs['FDR_Obrona']))
@@ -472,14 +546,27 @@ for _, t_row in teams_df.sort_values('name').iterrows():
 # ==============================================================================
 print("4/5 Przeliczanie silnika xPts (8 składników), Kokpitu i Skanera...")
 
-def poisson_tail(k_min, lam):
-    if lam <= 0.0:
+def nb_tail(k_min, mu, disp=1.7):
+    if mu <= 0.0:
         return 0.0
+    if k_min <= 0:
+        return 1.0
+    if disp <= 1.001:
+        cdf = 0.0
+        term = math.exp(-mu)
+        for k in range(k_min):
+            if k > 0:
+                term *= mu / k
+            cdf += term
+        return max(0.0, min(1.0, 1.0 - cdf))
+    r = mu / (disp - 1.0)
+    p = 1.0 / disp
+    q = 1.0 - p
+    term = p ** r
     cdf = 0.0
-    term = math.exp(-lam)
     for k in range(k_min):
         if k > 0:
-            term *= lam / k
+            term *= ((r + k - 1.0) / k) * q
         cdf += term
     return max(0.0, min(1.0, 1.0 - cdf))
 
@@ -510,13 +597,13 @@ def expected_saves_moments(lam):
     return e1, e2
 
 def mins_to_probs(xm):
-    if xm <= 0.5:
+    if xm <= 0.1:
         return 0.0, 0.0
-    p_play = min(0.99, xm / 20.0) if xm < 20.0 else min(0.99, 0.85 + 0.14 * min(1.0, (xm - 20.0) / 55.0))
-    p_60 = 1.0 / (1.0 + math.exp(-(xm - 56.0) / 8.5))
-    if xm < 15.0:
-        p_60 *= (xm / 15.0)
-    p_60 = min(p_play, max(0.0, p_60))
+    p_play = min(0.99, 1.0 - math.exp(-xm / 10.0))
+    sig_raw = 1.0 / (1.0 + math.exp(-(xm - 57.5) / 7.5))
+    sig_zero = 1.0 / (1.0 + math.exp(57.5 / 7.5))
+    p_60_base = max(0.0, (sig_raw - sig_zero) / (1.0 - sig_zero))
+    p_60 = min(p_play * 0.995, p_60_base)
     return p_play, p_60
 
 # Średnie pozycyjne (priory do stabilizacji graczy z małą próbką minut)
@@ -543,11 +630,24 @@ for pz in ['GKP', 'DEF', 'MID', 'FWD']:
     else:
         pos_priors[pz] = default_priors[pz]
 
-PRIOR_ATK = 270.0
-PRIOR_DC = 270.0
-PRIOR_BON = 360.0
-PRIOR_CRD = 450.0
-GOAL_PTS = {'GKP': 6.0, 'DEF': 6.0, 'MID': 5.0, 'FWD': 4.0}
+# ==============================================================================
+# PARAMETRY KONFIGURACYJNE SILNIKA (DO STROJENIA W TRAKCIE SEZONU)
+# ==============================================================================
+PRIOR_ATK = 900.0          # Siła wygładzania (minuty) dla NPxG/90 i xA/90
+PRIOR_DC = 450.0           # Siła wygładzania (minuty) dla DefCon/90 i Obrony/90
+PRIOR_BON = 630.0          # Siła wygładzania (minuty) dla Bonus/90
+PRIOR_CRD = 630.0          # Siła wygładzania (minuty) dla kartek
+EWMA_HALF_LIFE = 6.0       # Okres połowicznego zaniku formy (w meczach)
+DEFCON_DISP = 1.7          # Nadmierna dyspersja NB dla DefCon (Var = disp * mu)
+GW_DECAY = 0.88            # Dyskonto czasowe na kolejkę w przód
+FT_VALUE = 1.75            # Wycena 1 darmowego transferu (system do 5 FT)
+HIT_COST = 4.0             # Koszt płatnego transferu (-4.0 pkt)
+PEN_RATE_PER_MATCH = 0.14  # Średnia liczba karnych na mecz dla 1. wykonawcy
+PEN_CONV_PROB = 0.78       # Skuteczność rzutu karnego (i wartość xG)
+HA_ATK_MULT = 1.10         # Mnożnik ataku u siebie (wyjazd = 2 - HA_ATK_MULT = 0.90)
+HA_DEF_MULT = 0.90         # Mnożnik traconych goli u siebie (wyjazd = 2 - HA_DEF_MULT = 1.10)
+
+GOAL_PTS = {'GKP': 10.0, 'DEF': 6.0, 'MID': 5.0, 'FWD': 4.0}
 
 scenariusz_map = {
     "MM": ("🚧 Elitarny Pressing (Ciężko o punkty, mało miejsca)", 0.85, 0.90),
@@ -556,93 +656,131 @@ scenariusz_map = {
     "DD": ("🎪 Chłopcy do bicia (Słaby blok. Trening strzelecki)", 1.20, 1.12),
 }
 
-def calc_match_xpts(poz, x_mins_base, avail, xg90_eff, xa90_eff, defcon90_eff, saves90_eff,
-                    bonus90_eff, yc90_eff, rc90_eff, xgc90_team, opp, ha, xpts_boost=1.0):
-    if x_mins_base <= 0.1 or avail <= 0.0 or not opp:
-        return [0.0] * 9, 0.0, 0.0, 0.0, 0.0
-
-    p_play_raw, p_60_raw = mins_to_probs(x_mins_base)
-    p_play = p_play_raw * avail
-    p_60 = p_60_raw * avail
-    mf_play = x_mins_base / 90.0
-    mf = mf_play * avail
-
-    # 1. Występ (1 pkt za grę + 1 pkt za >=60 min)
-    pts_app = p_play + p_60
-
-    # Parametry rywala (bez podwójnego liczenia xGA przez booster)
-    opp_xga90 = short_to_xga.get(opp, med_npxgc90) / short_to_matches.get(opp, 1.0)
-    opp_xg90 = short_to_xg.get(opp, med_xg90) / short_to_matches.get(opp, 1.0)
-    opp_xga_ha = opp_xga90 * (1.15 if ha == "H" else 0.85)
-    atk_mult = max(0.45, min(1.80, opp_xga_ha / max(med_npxgc90, 0.5)))
-
-    # 2. Gole i 3. Asysty
-    exp_g_cond = xg90_eff * mf_play * atk_mult
-    exp_a_cond = xa90_eff * mf_play * atk_mult
-    exp_g = exp_g_cond * avail
-    exp_a = exp_a_cond * avail
+def _eval_single_mins_state(poz, m_state, npxg90_eff, xa90_eff, defcon90_eff, saves90_eff,
+                            bonus90_eff, yc90_eff, rc90_eff, is_pen,
+                            atk_mult, pen_mult, lam_gc_match, def_work_mult, save_mult):
+    if m_state <= 0.1:
+        return [0.0] * 9, 0.0
+    p_play_s, p_60_s = mins_to_probs(m_state)
+    mf_s = m_state / 90.0
     w_g = GOAL_PTS.get(poz, 4.0)
-    pts_g = exp_g * w_g
-    pts_a = exp_a * 3.0
-
-    # 4. Czyste konto (iloczynowy model Poissona) i 5. Kara za stracone gole (-1 za każde 2)
-    ha_def = 0.85 if ha == "H" else 1.15
-    lam_gc = max(0.25, ((xgc90_team * opp_xg90) / max(med_xg90, 0.5)) * ha_def)
-    cs_prob = math.exp(-lam_gc)
     cs_val = 4.0 if poz in ('GKP', 'DEF') else (1.0 if poz == 'MID' else 0.0)
-    pts_cs = cs_prob * p_60 * cs_val
-    gc_e1, gc_e2 = expected_gc_moments(lam_gc * mf_play) if poz in ('GKP', 'DEF') else (0.0, 0.0)
-    pts_gc = -gc_e1 * avail
 
-    # 6. DefCon (warunkowo przy pełnym występie mf_play, a dopiero wynik * avail)
+    # 1. Występ
+    pts_app_s = p_play_s + p_60_s
+
+    # 2. Gole (gra otwarta NPxG + rzuty karne dla 1. wykonawcy wraz z ryzykiem pudła -2 pkt)
+    exp_npg_s = npxg90_eff * mf_s * atk_mult
+    pen_att_s = (PEN_RATE_PER_MATCH * pen_mult * mf_s) if is_pen else 0.0
+    exp_pen_g_s = pen_att_s * PEN_CONV_PROB
+    exp_g_s = exp_npg_s + exp_pen_g_s
+    pts_g_s = exp_g_s * w_g - 2.0 * pen_att_s * (1.0 - PEN_CONV_PROB)
+
+    # 3. Asysty
+    exp_a_s = xa90_eff * mf_s * atk_mult
+    pts_a_s = exp_a_s * 3.0
+
+    # 4. Czyste konto (czas ekspozycji ograniczony do minut na boisku) i 5. Kara za stracone gole
+    cs_time_frac = max(60.0, min(90.0, m_state)) / 90.0
+    cs_prob_s = math.exp(-lam_gc_match * cs_time_frac)
+    pts_cs_s = cs_prob_s * p_60_s * cs_val
+    gc_e1_s, gc_e2_s = expected_gc_moments(lam_gc_match * mf_s) if poz in ('GKP', 'DEF') else (0.0, 0.0)
+    pts_gc_s = -gc_e1_s
+
+    # 6. DefCon (Rozkład Ujemny Dwumianowy z nadmierną dyspersją DEFCON_DISP)
     if poz in ('DEF', 'MID', 'FWD'):
-        def_work_mult = max(0.85, min(1.15, ((opp_xg90 / max(med_xg90, 0.5)) ** 0.5) * (0.95 if ha == "H" else 1.05)))
-        lam_dc = defcon90_eff * mf_play * def_work_mult
-        p_dc = poisson_tail(10 if poz == 'DEF' else 12, lam_dc)
-        pts_dc = p_dc * 2.0 * avail
+        lam_dc_s = defcon90_eff * mf_s * def_work_mult
+        p_dc_s = nb_tail(10 if poz == 'DEF' else 12, lam_dc_s, disp=DEFCON_DISP)
+        pts_dc_s = p_dc_s * 2.0
     else:
-        p_dc, pts_dc = 0.0, 0.0
+        p_dc_s, pts_dc_s = 0.0, 0.0
 
-    # 7. Obrony bramkarza (warunkowo przy pełnym występie mf_play, a dopiero wynik * avail)
+    # 7. Obrony bramkarza
     if poz == 'GKP':
-        save_mult = max(0.75, min(1.35, (opp_xg90 / max(med_xg90, 0.5)) * (0.92 if ha == "H" else 1.08)))
-        sv_e1, sv_e2 = expected_saves_moments(saves90_eff * mf_play * save_mult)
-        pts_sv = sv_e1 * avail
+        sv_e1_s, sv_e2_s = expected_saves_moments(saves90_eff * mf_s * save_mult)
+        pts_sv_s = sv_e1_s
     else:
-        sv_e1, sv_e2, pts_sv = 0.0, 0.0, 0.0
+        sv_e1_s, sv_e2_s, pts_sv_s = 0.0, 0.0, 0.0
 
-    # 8. Bonus (hybryda: dorobek w meczu + historyczny magnes na bonusy) i Kartki
-    match_bon = (
-        exp_g * 0.85 + exp_a * 0.45 +
-        (cs_prob * p_60 * 0.45 if poz in ('GKP', 'DEF') else 0.0) +
-        pts_sv * 0.25 + pts_dc * 0.12
+    # 8. Bonus (rekalibracja BPS 2026/27: niższa waga DefCon, wyższa kreacji/obron, mniejszy udział historii)
+    match_bon_s = (
+        exp_g_s * 0.85 + exp_a_s * 0.60 +
+        (cs_prob_s * p_60_s * 0.45 if poz in ('GKP', 'DEF') else 0.0) +
+        pts_sv_s * 0.35 + pts_dc_s * 0.05
     )
-    pts_bon = min(2.2 * avail, 0.55 * match_bon + 0.45 * (bonus90_eff * mf))
-    pts_crd = -(yc90_eff * 1.0 + rc90_eff * 3.0) * mf
+    pts_bon_s = min(2.2, 0.75 * match_bon_s + 0.25 * (bonus90_eff * mf_s))
+    pts_crd_s = -(yc90_eff * 1.0 + rc90_eff * 3.0) * mf_s
 
-    brk = [pts_app, pts_g, pts_a, pts_cs, pts_gc, pts_dc, pts_sv, pts_bon, pts_crd]
-    mean_cond = sum(brk) / avail
+    brk_s = [pts_app_s, pts_g_s, pts_a_s, pts_cs_s, pts_gc_s, pts_dc_s, pts_sv_s, pts_bon_s, pts_crd_s]
 
-    # Wariancja meczu (warunkowa przy występie + prawo całkowitej wariancji dla avail)
-    var_app = max(0.0, (p_play_raw + 3.0 * p_60_raw) - (p_play_raw + p_60_raw) ** 2)
-    var_g = ((w_g + 0.75) ** 2) * exp_g_cond
-    var_a = ((3.0 + 0.40) ** 2) * exp_a_cond
-    p_cs_eff = cs_prob * p_60_raw
+    # Wariancja warunkowa w danym stanie minutowym
+    var_app = max(0.0, (p_play_s + 3.0 * p_60_s) - (p_play_s + p_60_s) ** 2)
+    var_g = ((w_g + 0.75) ** 2) * exp_g_s + (4.0 * pen_att_s * (1.0 - PEN_CONV_PROB))
+    var_a = ((3.0 + 0.45) ** 2) * exp_a_s
+    p_cs_eff = cs_prob_s * p_60_s
     cs_pay = cs_val + (0.45 if poz in ('GKP', 'DEF') else 0.0)
     var_cs = (cs_pay ** 2) * p_cs_eff * (1.0 - p_cs_eff)
-    var_gc = max(0.0, gc_e2 - gc_e1 * gc_e1)
-    var_def_shared = var_cs + var_gc + 2.0 * (cs_pay * p_cs_eff) * gc_e1
-    var_dc = 4.0 * p_dc * (1.0 - p_dc)
-    var_sv = max(0.0, sv_e2 - sv_e1 * sv_e1)
-    bon_cond = pts_bon / avail
-    var_bon_resid = max(0.0, 0.55 * bon_cond * (2.2 - bon_cond))
-    var_crd = (yc90_eff * 1.0 + rc90_eff * 9.0) * mf_play
+    var_gc = max(0.0, gc_e2_s - gc_e1_s * gc_e1_s)
+    var_def_shared = var_cs + var_gc + 2.0 * (cs_pay * p_cs_eff) * gc_e1_s
+    var_dc = 4.0 * p_dc_s * (1.0 - p_dc_s)
+    var_sv = max(0.0, sv_e2_s - sv_e1_s * sv_e1_s)
+    var_bon_resid = max(0.0, 0.55 * pts_bon_s * (2.2 - pts_bon_s))
+    var_crd = (yc90_eff * 1.0 + rc90_eff * 9.0) * mf_s
+    var_s = var_app + var_g + var_a + var_def_shared + var_dc + var_sv + var_bon_resid + var_crd
 
-    var_cond = var_app + var_g + var_a + var_def_shared + var_dc + var_sv + var_bon_resid + var_crd
-    var_tot = avail * var_cond + avail * (1.0 - avail) * (mean_cond ** 2)
-    cs_sd = math.sqrt(max(0.0, var_def_shared)) * avail if poz in ('GKP', 'DEF', 'MID') else 0.0
+    return brk_s, var_s
 
-    return brk, cs_prob, opp_xga_ha, var_tot, cs_sd
+def calc_match_xpts(poz, p_start, m_start, p_sub, m_sub, avail, npxg90_eff, xa90_eff, defcon90_eff,
+                    saves90_eff, bonus90_eff, yc90_eff, rc90_eff, xgc90_team, opp, ha, is_pen=0):
+    w_start = avail * max(0.0, min(1.0, p_start))
+    w_sub = avail * max(0.0, min(1.0 - p_start, p_sub))
+    if (w_start + w_sub) <= 0.001 or not opp:
+        return [0.0] * 9, 0.0, 0.0, 0.0, 0.0
+
+    opp_m = float(short_to_matches.get(opp, 0))
+    opp_xga90 = (short_to_xga.get(opp, 0.0) / opp_m) if opp_m > 0 else mean_xgc90
+    opp_xg90 = (short_to_xg.get(opp, 0.0) / opp_m) if opp_m > 0 else mean_xg90
+
+    ha_atk = HA_ATK_MULT if ha == "H" else (2.0 - HA_ATK_MULT)
+    ha_def = HA_DEF_MULT if ha == "H" else (2.0 - HA_DEF_MULT)
+
+    opp_xga_ha = opp_xga90 * ha_atk
+    atk_mult = max(0.45, min(1.80, opp_xga_ha / max(mean_xgc90, 0.5)))
+    pen_mult = max(0.75, min(1.35, atk_mult ** 0.5))
+
+    lam_gc_match = max(0.32, ((xgc90_team * opp_xg90) / max(mean_xg90, 0.5)) * ha_def)
+    cs_prob_team = math.exp(-lam_gc_match)
+
+    def_work_mult = max(0.85, min(1.15, ((opp_xg90 / max(mean_xg90, 0.5)) ** 0.5) * (0.95 if ha == "H" else 1.05)))
+    save_mult = max(0.75, min(1.35, (opp_xg90 / max(mean_xg90, 0.5)) * (0.92 if ha == "H" else 1.08)))
+
+    brk_st, var_st = _eval_single_mins_state(
+        poz, m_start, npxg90_eff, xa90_eff, defcon90_eff, saves90_eff,
+        bonus90_eff, yc90_eff, rc90_eff, is_pen,
+        atk_mult, pen_mult, lam_gc_match, def_work_mult, save_mult
+    )
+    brk_sb, var_sb = _eval_single_mins_state(
+        poz, m_sub, npxg90_eff, xa90_eff, defcon90_eff, saves90_eff,
+        bonus90_eff, yc90_eff, rc90_eff, is_pen,
+        atk_mult, pen_mult, lam_gc_match, def_work_mult, save_mult
+    )
+
+    brk = [w_start * brk_st[i] + w_sub * brk_sb[i] for i in range(9)]
+    mu_st = sum(brk_st)
+    mu_sb = sum(brk_sb)
+    mu_tot = sum(brk)
+    w_dnp = max(0.0, 1.0 - w_start - w_sub)
+
+    # Prawo Całkowitej Wariancji dla rozłącznych stanów (START / SUB / DNP)
+    var_tot = (
+        w_start * var_st + w_sub * var_sb
+        + w_start * ((mu_st - mu_tot) ** 2)
+        + w_sub * ((mu_sb - mu_tot) ** 2)
+        + w_dnp * ((0.0 - mu_tot) ** 2)
+    )
+    cs_sd = math.sqrt(max(0.0, var_tot)) * 0.35 if poz in ('GKP', 'DEF', 'MID') else 0.0
+
+    return brk, cs_prob_team, opp_xga_ha, var_tot, cs_sd
 
 def get_scenario_for_opp(opp):
     if not opp:
@@ -661,14 +799,14 @@ def parse_return_date(news_str, ref_date_iso):
     low = news_str.lower()
     if "unknown return date" in low:
         return "UNKNOWN"
-    m = re.search(r'(?:expected back|until)\s+(\d{1,2})\s+([a-z]{3})', low)
+    m = re.search(r'(?:expected back|until)\s+(\d{1,2})\s+([a-z]{3,9})\.?', low)
     if not m:
         return None
     mon_map = {
         'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
         'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12
     }
-    mon = mon_map.get(m.group(2))
+    mon = mon_map.get(m.group(2)[:3])
     if not mon:
         return None
     try:
@@ -699,11 +837,28 @@ def calc_gw_avail(status_p, chance_p, ret_date, gw_num):
             return 0.0
     return 1.0
 
+def preseason_bimodal_mins(poz, cena):
+    if poz == 'GKP':
+        return (0.86, 90.0, 0.01, 15.0) if cena >= 4.5 else (0.05, 85.0, 0.02, 15.0)
+    if poz == 'DEF':
+        if cena >= 5.0: return (0.85, 85.0, 0.05, 18.0)
+        if cena >= 4.5: return (0.74, 82.0, 0.09, 18.0)
+        return (0.20, 75.0, 0.12, 18.0)
+    if poz == 'MID':
+        if cena >= 7.0: return (0.86, 83.0, 0.07, 20.0)
+        if cena >= 5.5: return (0.74, 78.0, 0.13, 21.0)
+        return (0.25, 70.0, 0.18, 19.0)
+    if cena >= 7.5: return (0.85, 83.0, 0.08, 20.0)
+    if cena >= 6.0: return (0.72, 77.0, 0.15, 21.0)
+    return (0.22, 68.0, 0.20, 19.0)
+
 kokpit_rows = []
 planer_xpts_map = {}
 buk_rows = []
+ewma_lam = math.log(2.0) / max(EWMA_HALF_LIFE, 1.0)
 
 for _, p in df_p.iterrows():
+    eid = int(p['id'])
     zaw = p['player']
     klub = p['team']
     poz = p['Pozycja']
@@ -713,63 +868,131 @@ for _, p in df_p.iterrows():
     minuty = float(p['min'])
     min_l5 = float(p['min_l5'])
     played_l5 = int(p['played_l5'])
+    starts_l5 = int(p['starts_l5'])
+    subs_l5 = int(p['subs_l5'])
     last_min = int(p['last_min'])
     apps_p = int(p['apps'])
-    club_m = max(float(team_to_matches.get(klub, 1.0)), 1.0)
-    sr_min = min(90.0, minuty / club_m)
-    sr_min_l5 = min(90.0, min_l5 / l5_denom) if l5_gws else sr_min
+    zk_p = int(p['ZK'])
+    is_pen_p = int(p['is_pen'])
+    cena_p = float(p['Cena'])
+
+    club_m = float(team_to_matches.get(klub, 0))
+    club_l5_m = float(p['club_l5_m'])
+    sr_min = min(90.0, minuty / club_m) if club_m > 0 else 0.0
+    sr_min_l5 = min(90.0, min_l5 / club_l5_m) if club_l5_m > 0 else sr_min
 
     status_p = str(p['status'])
     chance_p = int(p['chance'])
     news_p = str(p['news'])
     ret_date = parse_return_date(news_p, updated_at[:10])
 
-    # Oczekiwane bazowe minuty: zdrowy starter wracający po pauzie nie traci za zera w L5
-    if status_p == 'u':
-        x_mins_base = 0.0
-    elif not l5_gws:
-        x_mins_base = sr_min
-    elif chance_p >= 75 and last_min >= 60 and played_l5 > 0:
-        sr_played_l5 = min(90.0, min_l5 / float(played_l5))
-        sr_starts = min(90.0, minuty / max(float(apps_p), 1.0)) if apps_p > 0 else sr_played_l5
-        base_active = 0.35 * sr_starts + 0.65 * sr_played_l5
-        trust = min(1.0, max(float(apps_p), float(played_l5)) / 3.0)
-        x_mins_base = min(90.0, max(0.0, trust * base_active + (1.0 - trust) * (0.40 * sr_min + 0.60 * sr_min_l5)))
-    elif chance_p == 100 and last_min == 0 and played_l5 >= 2 and apps_p >= max(3, int(club_m * 0.6)):
-        sr_starts = min(90.0, minuty / max(float(apps_p), 1.0))
-        x_mins_base = min(90.0, max(0.0, 0.55 * sr_starts + 0.45 * (0.40 * sr_min + 0.60 * sr_min_l5)))
-    else:
-        x_mins_base = min(90.0, max(0.0, 0.40 * sr_min + 0.60 * sr_min_l5))
+    hist_entries = player_gw_hist.get(eid, [])
+    starts_mins_all = [h['min'] for _, h in hist_entries if h['min'] >= 46]
+    subs_mins_all = [h['min'] for _, h in hist_entries if 0 < h['min'] < 46]
 
-    # Stabilizowane wskaźniki (shrinkage na sezonie oraz na L5)
+    # Dwumodalny rozkład minut (p_start, m_start, p_sub, m_sub)
+    if status_p == 'u':
+        p_start, m_start, p_sub, m_sub = 0.0, 0.0, 0.0, 0.0
+    elif total_club_matches == 0 or club_m <= 0:
+        if chance_p == 0:
+            p_start, m_start, p_sub, m_sub = 0.0, 0.0, 0.0, 0.0
+        else:
+            p_start, m_start, p_sub, m_sub = preseason_bimodal_mins(poz, cena_p)
+    else:
+        n_st_all = len(starts_mins_all) if hist_entries else apps_p
+        if starts_mins_all:
+            m_start = min(90.0, max(55.0, (sum(starts_mins_all) + 2.0 * 80.0) / (len(starts_mins_all) + 2.0)))
+        elif apps_p > 0:
+            m_start = min(90.0, max(58.0, minuty / float(apps_p)))
+        else:
+            m_start = 78.0
+
+        m_sub = min(38.0, max(10.0, (sum(subs_mins_all) + 2.0 * 20.0) / (len(subs_mins_all) + 2.0))) if subs_mins_all else 20.0
+
+        r_start_sez = min(1.0, n_st_all / club_m)
+        non_st_sez = max(1.0, club_m - n_st_all)
+        r_sub_sez = min(0.85, len(subs_mins_all) / non_st_sez) if hist_entries else min(0.50, max(0, int(round(minuty / 22.0)) - apps_p) / non_st_sez)
+
+        if club_l5_m > 0:
+            r_start_l5 = min(1.0, starts_l5 / club_l5_m)
+            non_st_l5 = max(1.0, club_l5_m - starts_l5)
+            r_sub_l5 = min(0.85, subs_l5 / non_st_l5)
+        else:
+            r_start_l5, r_sub_l5 = r_start_sez, r_sub_sez
+
+        if chance_p >= 75 and last_min >= 60 and starts_l5 > 0:
+            r_start_active = min(1.0, starts_l5 / max(1.0, float(played_l5)))
+            p_start = 0.35 * r_start_sez + 0.65 * r_start_active
+        elif chance_p == 100 and last_min == 0 and starts_l5 >= 2 and r_start_sez >= 0.70:
+            p_start = 0.65 * r_start_sez + 0.35 * r_start_l5
+        else:
+            p_start = 0.35 * r_start_sez + 0.65 * r_start_l5
+
+        if club_m < 3:
+            w_prior_m = (3.0 - club_m) / 3.0
+            p_st_pr, _, p_sb_pr, _ = preseason_bimodal_mins(poz, cena_p)
+            p_start = (1.0 - w_prior_m) * p_start + w_prior_m * p_st_pr
+
+        p_start = max(0.0, min(0.98, p_start))
+        p_sub_cond = 0.40 * r_sub_sez + 0.60 * r_sub_l5
+        p_sub = max(0.0, min(1.0 - p_start, (1.0 - p_start) * p_sub_cond))
+
+    x_mins_base = p_start * m_start + p_sub * m_sub
+
+    # Wygładzanie bayesowskie + ciągłe ważenie czasowe EWMA (half-life = EWMA_HALF_LIFE)
     pr = pos_priors[poz]
-    xg90_stab = (float(p['xG']) + pr['xg'] * (PRIOR_ATK / 90.0)) / ((minuty + PRIOR_ATK) / 90.0)
-    xa90_stab = (float(p['xA']) + pr['xa'] * (PRIOR_ATK / 90.0)) / ((minuty + PRIOR_ATK) / 90.0)
     xg_l5 = float(p['xg_l5'])
     xa_l5 = float(p['xa_l5'])
-    if l5_gws and min_l5 > 0:
-        xg90_l5_stab = (xg_l5 + xg90_stab * (180.0 / 90.0)) / ((min_l5 + 180.0) / 90.0)
-        xa90_l5_stab = (xa_l5 + xa90_stab * (180.0 / 90.0)) / ((min_l5 + 180.0) / 90.0)
-        w_l5 = 0.25 * min(1.0, min_l5 / 270.0)
-        xg90_eff = (1.0 - w_l5) * xg90_stab + w_l5 * xg90_l5_stab
-        xa90_eff = (1.0 - w_l5) * xa90_stab + w_l5 * xa90_l5_stab
+    played_hist = [(gw_id, h) for gw_id, h in hist_entries if h['min'] > 0]
+    if played_hist:
+        n_h = len(played_hist)
+        w_min_sum = 0.0
+        w_npxg_sum, w_xa_sum, w_dc_sum, w_sv_sum = 0.0, 0.0, 0.0, 0.0
+        for idx_h, (_, h) in enumerate(played_hist):
+            age = (n_h - 1) - idx_h
+            w = math.exp(-ewma_lam * age)
+            w_min_sum += w * h['min']
+            npxg_h = max(0.0, h['xg'] - h['pen_att'] * 0.78)
+            w_npxg_sum += w * npxg_h
+            w_xa_sum += w * h['xa']
+            w_dc_sum += w * h['dc']
+            w_sv_sum += w * h['sv']
+        npxg90_eff = (w_npxg_sum + pr['xg'] * (PRIOR_ATK / 90.0)) / ((w_min_sum + PRIOR_ATK) / 90.0)
+        xa90_eff = (w_xa_sum + pr['xa'] * (PRIOR_ATK / 90.0)) / ((w_min_sum + PRIOR_ATK) / 90.0)
+        defcon90_eff = (w_dc_sum + pr['dc'] * (PRIOR_DC / 90.0)) / ((w_min_sum + PRIOR_DC) / 90.0)
+        saves90_eff = (w_sv_sum + pr['sv'] * (PRIOR_DC / 90.0)) / ((w_min_sum + PRIOR_DC) / 90.0)
     else:
-        xg90_eff, xa90_eff = xg90_stab, xa90_stab
+        npxg90_eff = (float(p['NPxG']) + pr['xg'] * (PRIOR_ATK / 90.0)) / ((minuty + PRIOR_ATK) / 90.0)
+        xa90_eff = (float(p['xA']) + pr['xa'] * (PRIOR_ATK / 90.0)) / ((minuty + PRIOR_ATK) / 90.0)
+        defcon90_eff = (float(p['DefCon']) + pr['dc'] * (PRIOR_DC / 90.0)) / ((minuty + PRIOR_DC) / 90.0)
+        saves90_eff = (float(p['Obrony']) + pr['sv'] * (PRIOR_DC / 90.0)) / ((minuty + PRIOR_DC) / 90.0)
 
-    defcon90_eff = (float(p['DefCon']) + pr['dc'] * (PRIOR_DC / 90.0)) / ((minuty + PRIOR_DC) / 90.0)
-    saves90_eff = (float(p['Obrony']) + pr['sv'] * (PRIOR_DC / 90.0)) / ((minuty + PRIOR_DC) / 90.0)
     bonus90_eff = (float(p['Bonus']) + pr['bon'] * (PRIOR_BON / 90.0)) / ((minuty + PRIOR_BON) / 90.0)
     yc90_eff = (float(p['ZK']) + pr['yc'] * (PRIOR_CRD / 90.0)) / ((minuty + PRIOR_CRD) / 90.0)
     rc90_eff = (float(p['CzK']) + pr['rc'] * (PRIOR_CRD / 90.0)) / ((minuty + PRIOR_CRD) / 90.0)
 
-    xgc90_team = team_to_xga.get(klub, med_npxgc90) / club_m
+    xgc90_team = (team_to_xga.get(klub, 0.0) / club_m) if club_m > 0 else mean_xgc90
 
-    # Oblicz prognozę xPts dla wszystkich 12 kolejek Planera (z datami powrotu po kontuzjach)
+    # Ryzyko zawieszenia za 4 ŻK (do GW19 -> 1 mecz) lub 9 ŻK (do GW32 -> 2 mecze)
+    yc_risk = ''
+    if zk_p == 4 and next_gw_num <= 19:
+        yc_risk = 'YC4'
+    elif zk_p == 9 and next_gw_num <= 32:
+        yc_risk = 'YC9'
+
+    p_yc_match = 1.0 - math.exp(-yc90_eff * (x_mins_base / 90.0))
+    susp_queue = []
+
     gw_xpts_dict = {}
     gw_details = {}
     for gw_num in planer_gws:
         fx = team_fixtures.get(klub, {}).get(gw_num, {'text': '', 'opp': '', 'ha': '', 'fdr_atk': 0, 'fdr_def': 0, 'matches': []})
-        avail = calc_gw_avail(status_p, chance_p, ret_date, gw_num)
+        avail_base = calc_gw_avail(status_p, chance_p, ret_date, gw_num)
+
+        susp_prob_now = min(0.85, sum(susp_queue)) if susp_queue else 0.0
+        avail = avail_base * (1.0 - susp_prob_now)
+        if susp_queue:
+            susp_queue.pop(0)
 
         tot_brk = [0.0] * 9
         tot_var = 0.0
@@ -779,8 +1002,9 @@ for _, p in df_p.iterrows():
         if fx['matches']:
             for o, h in fx['matches']:
                 m_brk, m_cs, m_xgc, m_var, m_cs_sd = calc_match_xpts(
-                    poz, x_mins_base, avail, xg90_eff, xa90_eff, defcon90_eff, saves90_eff,
-                    bonus90_eff, yc90_eff, rc90_eff, xgc90_team, o, h
+                    poz, p_start, m_start, p_sub, m_sub, avail, npxg90_eff, xa90_eff,
+                    defcon90_eff, saves90_eff, bonus90_eff, yc90_eff, rc90_eff,
+                    xgc90_team, o, h, is_pen=is_pen_p
                 )
                 for k_i in range(9):
                     tot_brk[k_i] += m_brk[k_i]
@@ -788,6 +1012,17 @@ for _, p in df_p.iterrows():
                 tot_cs_var += m_cs_sd * m_cs_sd
                 cs_list.append(m_cs)
                 xgc_sum += m_xgc
+
+                if avail > 0.1 and x_mins_base > 10.0:
+                    if zk_p == 4 and gw_num <= 19:
+                        p_trig = avail * p_yc_match * (1.0 - sum(susp_queue))
+                        if len(susp_queue) < 1: susp_queue.append(p_trig)
+                        else: susp_queue[0] += p_trig
+                    elif zk_p == 9 and gw_num <= 32:
+                        p_trig = avail * p_yc_match * (1.0 - (susp_queue[0] if susp_queue else 0.0))
+                        while len(susp_queue) < 2: susp_queue.append(0.0)
+                        susp_queue[0] += p_trig
+                        susp_queue[1] += p_trig
 
         gw_tot = sum(tot_brk)
         cs_gw = (1.0 - float(np.prod([1.0 - c for c in cs_list]))) if cs_list else 0.0
@@ -799,18 +1034,20 @@ for _, p in df_p.iterrows():
             'fx': fx, 'tot': gw_tot, 'brk': brk_round, 'cs': cs_gw, 'xgc': xgc_sum, 'sd': gw_sd
         }
 
-    xpts_6gw_sum = sum(gw_details[g]['tot'] for g in rolling_gws if g in gw_details)
+    # Zdyskontowana suma 6 kolejek (GW_DECAY ** k)
+    xpts_6gw_sum = sum(gw_details[g]['tot'] * (GW_DECAY ** idx_g) for idx_g, g in enumerate(rolling_gws) if g in gw_details)
     planer_xpts_map[zaw] = {
         'x6': round(xpts_6gw_sum, 2),
         'xm': int(round(x_mins_base)),
         'gws': gw_xpts_dict
     }
-    # Skaner BUK (gracze pola >=90 min, Niedobór/90 = xG/90 - G/90 + Szansa na gola / Kurs fair)
+    # Skaner BUK (normalizacja pod pojedynczy mecz w DGW!)
     if minuty >= 90.0 and poz in ('DEF', 'MID', 'FWD'):
         gd1_b = gw_details.get(rolling_gws[0], {'fx': {'text': 'BLANK', 'opp': '', 'ha': '', 'fdr_atk': 0, 'matches': []}, 'brk': [0.0]*9, 'xgc': 0.0}) if rolling_gws else {'fx': {'text': 'BLANK', 'opp': '', 'ha': '', 'fdr_atk': 0, 'matches': []}, 'brk': [0.0]*9, 'xgc': 0.0}
         fx1_b = gd1_b['fx']
         opp1_b = fx1_b['opp']
-        xgc_opp_b = round(float(gd1_b['xgc']), 2)
+        n_matches_b = max(1, len(fx1_b.get('matches', [])))
+        xgc_opp_b = round(float(gd1_b['xgc']) / n_matches_b, 2)
         ppda_opp_b = round(float(short_to_ppda.get(opp1_b, 0.0)), 2) if opp1_b else 0.0
         xg_tot_b = float(p['xG'])
         g_tot_b = int(p['G'])
@@ -818,19 +1055,19 @@ for _, p in df_p.iterrows():
         g90_b = (g_tot_b / minuty) * 90.0
         def90_b = xg90_b - g90_b
         deftot_b = xg_tot_b - g_tot_b
-        exp_g1_b = float(gd1_b['brk'][1]) / GOAL_PTS.get(poz, 4.0)
+        exp_g1_b = (float(gd1_b['brk'][1]) / GOAL_PTS.get(poz, 4.0)) / n_matches_b
         p_goal_b = (1.0 - math.exp(-exp_g1_b)) * 100.0 if exp_g1_b > 0 else 0.0
         fair_odds_b = round(100.0 / p_goal_b, 2) if p_goal_b >= 1.0 else 0.0
         has_fix_b = bool(fx1_b.get('matches'))
         active_b = (status_p != 'u' and chance_p > 0 and has_fix_b)
-        if active_b and def90_b >= 0.25 and xgc_opp_b > med_npxgc90 and 0 < ppda_opp_b < med_ppda:
+        if active_b and def90_b >= 0.25 and xgc_opp_b > mean_xgc90 and 0 < ppda_opp_b < med_ppda:
             setup_b, setup_rank_b = "🔥 KANDYDAT NA GOLA", 2
-        elif active_b and def90_b >= 0.15 and (xgc_opp_b > med_npxgc90 or (0 < ppda_opp_b < med_ppda)):
+        elif active_b and def90_b >= 0.15 and (xgc_opp_b > mean_xgc90 or (0 < ppda_opp_b < med_ppda)):
             setup_b, setup_rank_b = "⚡ BLISKI GOLA", 1
         else:
             setup_b, setup_rank_b = "", 0
         buk_rows.append({
-            'Zawodnik': zaw, 'Klub': klub, 'Pozycja': poz, 'Cena': round(float(p['Cena']), 1),
+            'Zawodnik': zaw, 'Klub': klub, 'Pozycja': poz, 'Cena': round(cena_p, 1),
             'Minuty': int(minuty), 'Min_L5': int(min_l5), 'xG_L5': round(xg_l5, 2),
             'Mecz': fx1_b['text'] or 'BLANK', 'FDR_Atk': int(fx1_b.get('fdr_atk', 0)) if has_fix_b else 0,
             'xG': round(xg_tot_b, 2), 'G': g_tot_b, 'xG90': round(xg90_b, 2),
@@ -838,10 +1075,10 @@ for _, p in df_p.iterrows():
             'xGC_Opp': xgc_opp_b, 'PPDA_Opp': ppda_opp_b,
             'P_Goal': round(p_goal_b, 1), 'Fair_Odds': fair_odds_b,
             'Setup': setup_b, 'Setup_Rank': setup_rank_b,
-            'status': status_p, 'chance': chance_p, 'news': news_p, 'is_pen': int(p['is_pen'])
+            'status': status_p, 'chance': chance_p, 'news': news_p, 'is_pen': is_pen_p
         })
-    # Filtr wejściowy do Kokpitu (>=50 min średnio w sezonie, w L5 LUB powrót >=60 min w ostatniej kolejce)
-    if minuty <= 0 or (sr_min < 50.0 and sr_min_l5 < 50.0 and last_min < 60):
+    # Filtr wejściowy do Kokpitu (>=50 min średnio w sezonie, w L5 LUB powrót >=60 min w ostatniej kolejce; GW0 pokazuje całą kadrę)
+    if total_club_matches > 0 and (minuty <= 0 or (sr_min < 50.0 and sr_min_l5 < 50.0 and last_min < 60)):
         continue
 
     posiadanie = float(p['Posiadanie'])
@@ -963,36 +1200,55 @@ kokpit_rows.sort(key=lambda x: x['xPts_6GW'], reverse=True)
 at_vals, top5_labels = [], []
 for gw_i in range(1, 39):
     sorted_clubs = sorted(chip_scores_by_gw[gw_i], key=lambda x: x[2], reverse=True)
-    if max_matches < 5:
+    if total_club_matches < 50:
         at_vals.append(0.0)
         top5_labels.append("—")
     else:
         at_vals.append(float(sum(x[2] for x in sorted_clubs[:5])))
         top5_labels.append(", ".join([f"{x[0]} ({x[1]})" for x in sorted_clubs[:5]]))
 
-avg_at_19 = float(np.mean(at_vals[:19]))
-std_at_19 = float(np.std(at_vals[:19], ddof=1))
+def _calc_half_stats(sub_at, sub_aw):
+    valid_at = [x for x in sub_at if x > 0]
+    valid_aw = [x for x in sub_aw if x > 0]
+    if len(valid_at) < 2:
+        return 0.0, 0.0, 0.0, 0.0, 0.0
+    avg_fh = float(np.mean(valid_at))
+    std_fh = float(np.std(valid_at, ddof=1))
+    med_fh = float(np.median(valid_at))
+    avg_wc = float(np.mean(valid_aw)) if len(valid_aw) >= 2 else avg_fh
+    std_wc = float(np.std(valid_aw, ddof=1)) if len(valid_aw) >= 2 else std_fh
+    return avg_fh, std_fh, med_fh, avg_wc, std_wc
 
-aw_vals = [0.0 if at_vals[i] == 0 else float(np.mean(at_vals[i:i+5])) for i in range(38)]
-avg_aw_37 = float(np.mean(aw_vals[:37]))
-std_aw_37 = float(np.std(aw_vals[:37], ddof=1))
-med_at_37 = float(np.median(at_vals[:37]))
+aw_vals = [0.0 if at_vals[i] == 0 else float(np.mean(at_vals[i:min(38, i+5)])) for i in range(38)]
+
+avg_fh_1, std_fh_1, med_fh_1, avg_wc_1, std_wc_1 = _calc_half_stats(at_vals[:19], aw_vals[:19])
+avg_fh_2, std_fh_2, med_fh_2, avg_wc_2, std_wc_2 = _calc_half_stats(at_vals[19:], aw_vals[19:])
+
+avg_at_19, std_at_19, med_at_37 = avg_fh_1, std_fh_1, med_fh_1
+avg_aw_37, std_aw_37 = avg_wc_1, std_wc_1
 
 scanner_rows = []
 for i in range(38):
     gw_i = i + 1
     at_v, aw_v = at_vals[i], aw_vals[i]
-    window_5 = at_vals[i:i+5]
+    window_5 = at_vals[i:min(38, i+5)]
+
+    if gw_i <= 19:
+        avg_fh, std_fh, med_fh, avg_wc, std_wc = avg_fh_1, std_fh_1, med_fh_1, avg_wc_1, std_wc_1
+    else:
+        avg_fh, std_fh, med_fh, avg_wc, std_wc = avg_fh_2, std_fh_2, med_fh_2, avg_wc_2, std_wc_2
 
     if at_v == 0: fh_verdict = "⏳ Trwa zbieranie danych (Odblokowanie po GW5)"
-    elif at_v >= (avg_at_19 + std_at_19): fh_verdict = "💣 WYBUCHOWA - Rozważ Free Hit!"
-    elif at_v >= avg_at_19: fh_verdict = "✅ Dobry moment na atak"
+    elif at_v >= (avg_fh + std_fh): fh_verdict = "💣 WYBUCHOWA - Rozważ Free Hit!"
+    elif at_v >= avg_fh: fh_verdict = "✅ Dobry moment na atak"
     else: fh_verdict = "⚠️ Trudna (Giganci grają ze sobą)"
 
-    cnt_good = sum(1 for x in window_5 if x >= med_at_37)
+    req_good = max(1, int(math.ceil(len(window_5) * 0.6)))
+    cnt_good = sum(1 for x in window_5 if x >= med_fh)
     if aw_v == 0: wc_verdict = "⏳ Trwa zbieranie danych..."
-    elif aw_v >= (avg_aw_37 + std_aw_37) and cnt_good >= 3: wc_verdict = "💣 ODPALAJ WILDCARD!"
-    elif aw_v >= avg_aw_37 and cnt_good >= 3: wc_verdict = "✅ Długoterminowa autostrada"
+    elif aw_v >= (avg_wc + std_wc) and cnt_good >= req_good: wc_verdict = "💣 ODPALAJ WILDCARD!"
+    elif aw_v >= avg_wc and cnt_good >= req_good: wc_verdict = "✅ Długoterminowa autostrada"
+    elif len(window_5) <= 2: wc_verdict = "🏁 Końcówka sezonu (1–2 GW do końca)"
     else: wc_verdict = "⚠️ Trudny kalendarz (Nie używaj WC)"
 
     scanner_rows.append({
@@ -1612,8 +1868,8 @@ html_app = f"""<!DOCTYPE html>
         <select id="bMinMins" onchange="renderBuk()">
           <option value="90">&ge; 90 min</option>
           <option value="180">&ge; 180 min</option>
-          <option value="270" selected>&ge; 270 min</option>
-          <option value="450">&ge; 450 min</option>
+          <option value="270">&ge; 270 min</option>
+          <option value="450" selected>&ge; 450 min</option>
         </select>
       </div>
       <div class="toolbar-group"><label style="cursor:pointer;"><input type="checkbox" id="bOnlySetup" checked onchange="renderBuk()"> Tylko 🔥 / ⚡</label></div>
@@ -1656,8 +1912,11 @@ const teamFixShort = {json_team_fix_short};
 const gwMeta = {json_gw_meta};
 const dataKokpit = {json_kokpit};
 const dataBuk = {json_buk};
-const medXgc = {med_npxgc90:.3f};
+const medXgc = {mean_xgc90:.3f};
 const medPpda = {med_ppda:.2f};
+const GW_DECAY = {GW_DECAY};
+const FT_VALUE = {FT_VALUE};
+const HIT_COST = {HIT_COST};
 const planerXptsMap = {json_planer_xpts};
 const radarCuts = {json_radar_cuts};
 const rollingGWs = {json_rolling_gws};
@@ -1937,7 +2196,7 @@ function normStr(s) {{
     .replace(/œ/g, 'oe')
     .replace(/þ/g, 'th')
     .normalize('NFD')
-    .replace(/[\\u0300-\\u036f]/g, '')
+    .replace(/[\u0300-\u036f]/g, '')
     .trim();
 }}
 
@@ -2683,8 +2942,14 @@ function calcPlanerDecision(row, pInfo, isSquad) {{
   if (!checkGws.length) checkGws = planerGWs;
 
   const winLen = Math.min(4, checkGws.length);
-  const baseCut = (pInfo.Pozycja === 'GKP' || pInfo.Pozycja === 'DEF') ? 12.0 : 14.0;
-  const cut = baseCut * (winLen / 4);
+  const priceFactor = (pInfo.Pozycja === 'GKP' || pInfo.Pozycja === 'DEF')
+    ? Math.max(0.75, Math.min(1.25, pInfo.Cena / 5.0))
+    : Math.max(0.72, Math.min(1.30, pInfo.Cena / 6.5));
+  const baseCut = ((pInfo.Pozycja === 'GKP' || pInfo.Pozycja === 'DEF') ? 11.5 : 13.5) * priceFactor;
+
+  let decayWeightSum = 0;
+  for (let j = 0; j < winLen; j++) decayWeightSum += Math.pow(GW_DECAY, j);
+  const cut = baseCut * (decayWeightSum / 4.0);
 
   const gwsXp = checkGws.map(gw => ({{
     gw,
@@ -2694,17 +2959,17 @@ function calcPlanerDecision(row, pInfo, isSquad) {{
 
   for (let i = 0; i <= gwsXp.length - winLen; i++) {{
     let sum = 0;
-    for (let j = 0; j < winLen; j++) sum += gwsXp[i + j].xp;
+    for (let j = 0; j < winLen; j++) sum += gwsXp[i + j].xp * Math.pow(GW_DECAY, j);
     if (sum < cut) {{
       const slice = gwsXp.slice(i, i + winLen);
-      const reason = `Słabe ${{winLen}} GW (${{sum.toFixed(1)}} < ${{cut.toFixed(1)}} xPts): ` +
+      const reason = `Słabe ${{winLen}} GW (zdyskontowane ${{sum.toFixed(1)}} < ${{cut.toFixed(1)}} xPts dla ceny £${{pInfo.Cena.toFixed(1)}}m): ` +
         slice.map(s => `GW${{s.gw}} ${{s.fx}} (${{s.xp.toFixed(1)}})`).join(', ');
       if (i === 0) return {{ text: `🚨 Słabe ${{winLen}}GW TERAZ (${{sum.toFixed(1)}})`, cls: 'dec-now', tip: reason }};
       if (i === 1) return {{ text: `⏳ Spadek xPts od GW${{gwsXp[1].gw}} (${{sum.toFixed(1)}})`, cls: 'dec-soon', tip: reason }};
       return {{ text: `📅 Spadek xPts od GW${{gwsXp[i].gw}} (${{sum.toFixed(1)}})`, cls: 'dec-plan', tip: reason }};
     }}
   }}
-  return {{ text: '✅ Mocny', cls: 'dec-ok', tip: `W każdym oknie ${{winLen}} GW prognoza ≥ ${{cut.toFixed(1)}} xPts` }};
+  return {{ text: '✅ Mocny', cls: 'dec-ok', tip: `W każdym oknie ${{winLen}} GW zdyskontowana prognoza ≥ ${{cut.toFixed(1)}} xPts` }};
 }}
 
 function isBenchInGw(playerName, gw) {{
@@ -3167,7 +3432,7 @@ function getWindowXpts(playerName, startGw, count) {{
   for (let i = 0; i < count; i++) {{
     const gw = startGw + i;
     if (gw > 38) break;
-    sum += getPlayerGwXptsObj(playerName, gw).t;
+    sum += getPlayerGwXptsObj(playerName, gw).t * Math.pow(GW_DECAY, i);
   }}
   return sum;
 }}
@@ -3292,8 +3557,19 @@ function renderReplacer() {{
       const diffTxt = c.priceDiff === 0 ? '±0.0' : (c.priceDiff < 0 ? `-${{Math.abs(c.priceDiff).toFixed(1)}}` : `+${{c.priceDiff.toFixed(1)}}`);
       const diffCls = c.priceDiff < 0 ? 'rep-diff-save' : (c.priceDiff > 0 ? 'rep-diff-add' : '');
       const xmCls = c.xMins < 70 ? 'min-warn' : '';
-      const deltaTxt = (c.delta >= 0 ? '+' : '') + c.delta.toFixed(1);
-      const deltaCls = c.delta > 0.05 ? 'rep-delta-pos' : (c.delta < -0.05 ? 'rep-delta-neg' : '');
+     const netFt = c.delta - FT_VALUE;
+      const netHit = c.delta - HIT_COST;
+      let deltaTxt = (c.delta >= 0 ? '+' : '') + c.delta.toFixed(1);
+      let deltaCls = c.delta < -0.05 ? 'rep-delta-neg' : '';
+      if (c.delta >= HIT_COST) {{
+        deltaTxt = `+${{c.delta.toFixed(1)}} (Net -4: +${{netHit.toFixed(1)}})`;
+        deltaCls = 'rep-delta-pos';
+      }} else if (c.delta >= FT_VALUE) {{
+        deltaTxt = `+${{c.delta.toFixed(1)}} (Net FT: +${{netFt.toFixed(1)}})`;
+        deltaCls = 'rep-delta-pos';
+      }} else if (c.delta > 0.05) {{
+        deltaTxt = `+${{c.delta.toFixed(1)}} (< FT ${{FT_VALUE}})`;
+      }}
       const fxCells = winGws.map(g => {{
         const fx = getPosFixture(c.team_short, c.pos, g);
         const xp = getPlayerGwXptsObj(c.player, g).t;
