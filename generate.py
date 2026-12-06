@@ -197,7 +197,22 @@ df_p['min'] = safe_num_col(elements_df, 'minutes', 0).astype(int)
 df_p['G'] = safe_num_col(elements_df, 'goals_scored', 0).astype(int)
 df_p['A'] = safe_num_col(elements_df, 'assists', 0).astype(int)
 df_p['xG'] = safe_num_col(elements_df, 'expected_goals', 0.0)
-pen_scored_col = safe_num_col(elements_df, 'penalties_scored', 0)
+pen_att_hist_map = {
+    eid: sum(h.get('pen_att', 0) for _, h in entries)
+    for eid, entries in player_gw_hist.items()
+}
+pen_att_col = df_p['id'].map(lambda i: pen_att_hist_map.get(int(i), 0)).astype(float)
+has_live_hist = any(gw_live_raw.get(g) for g in all_hist_gws)
+if has_live_hist:
+    df_p['NPxG'] = np.maximum(0.0, df_p['xG'] - pen_att_col * 0.78)
+else:
+    is_pen_tmp = (safe_num_col(elements_df, 'penalties_order', 0) == 1)
+    pen_xG_est = np.where(
+        is_pen_tmp,
+        np.minimum(df_p['xG'] * 0.45, (df_p['min'] / 90.0) * 0.14 * 0.78),
+        safe_num_col(elements_df, 'penalties_missed', 0) * 0.78
+    )
+    df_p['NPxG'] = np.maximum(0.0, df_p['xG'] - pen_xG_est)
 pen_missed_col = safe_num_col(elements_df, 'penalties_missed', 0)
 pen_xG_est = (pen_scored_col + pen_missed_col) * 0.78
 if pen_scored_col.sum() == 0:
@@ -308,6 +323,7 @@ finished_fix = fixtures_df[
 ].copy()
 
 xg_by_team = df_p.groupby('team_id')['xG'].sum().to_dict()
+npxg_by_team = df_p.groupby('team_id')['NPxG'].sum().to_dict()
 gkp_df = elements_df[(elements_df['element_type'] == 1) & (safe_num_col(elements_df, 'minutes', 0) > 0)].copy()
 gkp_df['xgc_f'] = safe_num_col(gkp_df, 'expected_goals_conceded', 0.0)
 gkp_df['min_f'] = safe_num_col(gkp_df, 'minutes', 0.0)
@@ -335,8 +351,8 @@ for _, t_row in teams_df.iterrows():
     pts = wins * 3 + draws
 
     xg_tot = float(xg_by_team.get(tid, 0.0))
-    npxg_tot = xg_tot
-    xga_tot = float(team_id_to_xga90.get(tid, 1.4)) * m_safe
+    npxg_tot = float(npxg_by_team.get(tid, 0.0))
+    xga_tot = (float(team_id_to_xga90.get(tid, 1.4)) * m_cnt) if m_cnt > 0 else 0.0
     npxga_tot = xga_tot
 
     if skrot in ppda_baza:
@@ -442,7 +458,7 @@ short_to_def = dict(zip(df_clubs['Skrót'], df_clubs['FDR_Obrona']))
 short_to_xga = dict(zip(df_clubs['Skrót'], df_clubs['xGA']))
 short_to_npxga = dict(zip(df_clubs['Skrót'], df_clubs['NPxGA']))
 short_to_xg = dict(zip(df_clubs['Skrót'], df_clubs['xG']))
-short_to_matches = dict(zip(df_clubs['Skrót'], df_clubs['matches'].replace(0, 1)))
+short_to_matches = dict(zip(df_clubs['Skrót'], df_clubs['matches']))
 short_to_ppda = dict(zip(df_clubs['Skrót'], df_clubs['PPDA']))
 team_to_xga = dict(zip(df_clubs['team'], df_clubs['xGA']))
 team_to_npxg = dict(zip(df_clubs['team'], df_clubs['NPxG']))
@@ -494,7 +510,7 @@ for _, t_row in teams_df.sort_values('name').iterrows():
     team_fixtures[tname] = {}
     team_fixtures_short[tshort] = {}
 
-    t_npxg_90 = team_to_npxg.get(tname, 0.0) / team_to_matches.get(tname, 1.0)
+    t_npxg_90 = team_to_npxg.get(tname, 0.0) / max(float(team_to_matches.get(tname, 0)), 1.0)
 
     for gw_i in range(1, 39):
         m = sched_fix[(sched_fix['event'] == gw_i) & ((sched_fix['team_h'] == tid) | (sched_fix['team_a'] == tid))]
@@ -519,7 +535,7 @@ for _, t_row in teams_df.sort_values('name').iterrows():
                 ov_l.append(f_ov); atk_l.append(f_atk); def_l.append(f_def)
                 m_details.append((opp, ha))
 
-                opp_npxga_90 = short_to_npxga.get(opp, 0.0) / short_to_matches.get(opp, 1.0)
+                opp_npxga_90 = short_to_npxga.get(opp, 0.0) / max(float(short_to_matches.get(opp, 0)), 1.0)
                 c_score += t_npxg_90 * opp_npxga_90 * (1.15 if ha == "H" else 0.85) / 1.5
 
             cell_obj = {
@@ -615,8 +631,8 @@ default_priors = {
 }
 pos_priors = {}
 for pz in ['GKP', 'DEF', 'MID', 'FWD']:
-    sub = df_p[(df_p['Pozycja'] == pz) & (df_p['min'] >= 270)]
-    if len(sub) >= 5:
+    sub = df_p[(df_p['Pozycja'] == pz) & (df_p['min'] > 0)]
+    if len(sub) >= 5 and sub['min'].sum() >= 90:
         m90 = sub['min'].sum() / 90.0
         pos_priors[pz] = {
             'xg': float(sub['xG'].sum() / m90),
@@ -660,8 +676,9 @@ def _eval_single_mins_state(poz, m_state, npxg90_eff, xa90_eff, defcon90_eff, sa
                             bonus90_eff, yc90_eff, rc90_eff, is_pen,
                             atk_mult, pen_mult, lam_gc_match, def_work_mult, save_mult):
     if m_state <= 0.1:
-        return [0.0] * 9, 0.0
-    p_play_s, p_60_s = mins_to_probs(m_state)
+        return [0.0] * 9, 0.0, 0.0, 0.0, 0.0
+    _, p_60_s = mins_to_probs(m_state)
+    p_play_s = 1.0  # Stan START/SUB jest warunkowy na wejście na boisko (DNP wycenia w_dnp)
     mf_s = m_state / 90.0
     w_g = GOAL_PTS.get(poz, 4.0)
     cs_val = 4.0 if poz in ('GKP', 'DEF') else (1.0 if poz == 'MID' else 0.0)
@@ -713,29 +730,29 @@ def _eval_single_mins_state(poz, m_state, npxg90_eff, xa90_eff, defcon90_eff, sa
 
     brk_s = [pts_app_s, pts_g_s, pts_a_s, pts_cs_s, pts_gc_s, pts_dc_s, pts_sv_s, pts_bon_s, pts_crd_s]
 
-    # Wariancja warunkowa w danym stanie minutowym
-    var_app = max(0.0, (p_play_s + 3.0 * p_60_s) - (p_play_s + p_60_s) ** 2)
+    var_app = max(0.0, p_60_s * (1.0 - p_60_s))
     var_g = ((w_g + 0.75) ** 2) * exp_g_s + (4.0 * pen_att_s * (1.0 - PEN_CONV_PROB))
     var_a = ((3.0 + 0.45) ** 2) * exp_a_s
     p_cs_eff = cs_prob_s * p_60_s
-    cs_pay = cs_val + (0.45 if poz in ('GKP', 'DEF') else 0.0)
+    cs_pay = cs_val + (0.34 if poz in ('GKP', 'DEF') else 0.0)
     var_cs = (cs_pay ** 2) * p_cs_eff * (1.0 - p_cs_eff)
     var_gc = max(0.0, gc_e2_s - gc_e1_s * gc_e1_s)
     var_def_shared = var_cs + var_gc + 2.0 * (cs_pay * p_cs_eff) * gc_e1_s
+    mu_def_s = (cs_pay * p_cs_eff - gc_e1_s) if poz in ('GKP', 'DEF', 'MID') else 0.0
     var_dc = 4.0 * p_dc_s * (1.0 - p_dc_s)
     var_sv = max(0.0, sv_e2_s - sv_e1_s * sv_e1_s)
     var_bon_resid = max(0.0, 0.55 * pts_bon_s * (2.2 - pts_bon_s))
     var_crd = (yc90_eff * 1.0 + rc90_eff * 9.0) * mf_s
     var_s = var_app + var_g + var_a + var_def_shared + var_dc + var_sv + var_bon_resid + var_crd
 
-    return brk_s, var_s
+    return brk_s, var_s, mu_def_s, var_def_shared, exp_g_s
 
 def calc_match_xpts(poz, p_start, m_start, p_sub, m_sub, avail, npxg90_eff, xa90_eff, defcon90_eff,
                     saves90_eff, bonus90_eff, yc90_eff, rc90_eff, xgc90_team, opp, ha, is_pen=0):
     w_start = avail * max(0.0, min(1.0, p_start))
     w_sub = avail * max(0.0, min(1.0 - p_start, p_sub))
     if (w_start + w_sub) <= 0.001 or not opp:
-        return [0.0] * 9, 0.0, 0.0, 0.0, 0.0
+        return [0.0] * 9, 0.0, 0.0, 0.0, 0.0, 0.0
 
     opp_m = float(short_to_matches.get(opp, 0))
     opp_xga90 = (short_to_xga.get(opp, 0.0) / opp_m) if opp_m > 0 else mean_xgc90
@@ -754,12 +771,12 @@ def calc_match_xpts(poz, p_start, m_start, p_sub, m_sub, avail, npxg90_eff, xa90
     def_work_mult = max(0.85, min(1.15, ((opp_xg90 / max(mean_xg90, 0.5)) ** 0.5) * (0.95 if ha == "H" else 1.05)))
     save_mult = max(0.75, min(1.35, (opp_xg90 / max(mean_xg90, 0.5)) * (0.92 if ha == "H" else 1.08)))
 
-    brk_st, var_st = _eval_single_mins_state(
+    brk_st, var_st, mu_def_st, vdef_st, eg_st = _eval_single_mins_state(
         poz, m_start, npxg90_eff, xa90_eff, defcon90_eff, saves90_eff,
         bonus90_eff, yc90_eff, rc90_eff, is_pen,
         atk_mult, pen_mult, lam_gc_match, def_work_mult, save_mult
     )
-    brk_sb, var_sb = _eval_single_mins_state(
+    brk_sb, var_sb, mu_def_sb, vdef_sb, eg_sb = _eval_single_mins_state(
         poz, m_sub, npxg90_eff, xa90_eff, defcon90_eff, saves90_eff,
         bonus90_eff, yc90_eff, rc90_eff, is_pen,
         atk_mult, pen_mult, lam_gc_match, def_work_mult, save_mult
@@ -771,22 +788,30 @@ def calc_match_xpts(poz, p_start, m_start, p_sub, m_sub, avail, npxg90_eff, xa90
     mu_tot = sum(brk)
     w_dnp = max(0.0, 1.0 - w_start - w_sub)
 
-    # Prawo Całkowitej Wariancji dla rozłącznych stanów (START / SUB / DNP)
     var_tot = (
         w_start * var_st + w_sub * var_sb
         + w_start * ((mu_st - mu_tot) ** 2)
         + w_sub * ((mu_sb - mu_tot) ** 2)
-        + w_dnp * ((0.0 - mu_tot) ** 2)
+        + w_dnp * (mu_tot ** 2)
     )
-    cs_sd = math.sqrt(max(0.0, var_tot)) * 0.35 if poz in ('GKP', 'DEF', 'MID') else 0.0
+    mu_def_tot = w_start * mu_def_st + w_sub * mu_def_sb
+    var_def_tot = (
+        w_start * vdef_st + w_sub * vdef_sb
+        + w_start * ((mu_def_st - mu_def_tot) ** 2)
+        + w_sub * ((mu_def_sb - mu_def_tot) ** 2)
+        + w_dnp * (mu_def_tot ** 2)
+    )
+    cs_sd = math.sqrt(max(0.0, var_def_tot)) if poz in ('GKP', 'DEF', 'MID') else 0.0
+    exp_g_tot = w_start * eg_st + w_sub * eg_sb
 
-    return brk, cs_prob_team, opp_xga_ha, var_tot, cs_sd
+    return brk, cs_prob_team, opp_xga_ha, var_tot, cs_sd, exp_g_tot
 
 def get_scenario_for_opp(opp):
     if not opp:
         return "", "Brak danych", 1.0, 1.0
     ppda_o = short_to_ppda.get(opp, 0.0)
-    xga90_o = short_to_xga.get(opp, 0.0) / short_to_matches.get(opp, 1.0)
+    opp_m_sc = float(short_to_matches.get(opp, 0))
+    xga90_o = (short_to_xga.get(opp, 0.0) / opp_m_sc) if opp_m_sc > 0 else mean_xgc90
     szyfr = ("D" if ppda_o > med_ppda else "M") + ("D" if xga90_o > med_npxgc90 else "M")
     desc, old_b, xpts_b = scenariusz_map.get(szyfr, ("Brak danych", 1.0, 1.0))
     return szyfr, desc, old_b, xpts_b
@@ -821,6 +846,23 @@ def parse_return_date(news_str, ref_date_iso):
         return None
 
 def calc_gw_avail(status_p, chance_p, ret_date, gw_num):
+    if status_p == 'u':
+        return 0.0
+    if gw_num == next_gw_num:
+        return chance_p / 100.0
+    gw_dt = gw_date_map.get(gw_num, '')
+    if status_p == 's':
+        if ret_date == "UNKNOWN":
+            return 0.0
+        if ret_date and gw_dt and gw_dt < ret_date:
+            return 0.0
+        return 1.0
+    if status_p in ('i', 'n') and chance_p == 0:
+        if ret_date == "UNKNOWN":
+            return 0.0
+        if ret_date and gw_dt and gw_dt < ret_date:
+            return 0.0
+    return 1.0
     if status_p == 'u':
         return 0.0
     if gw_num == next_gw_num:
@@ -887,7 +929,7 @@ for _, p in df_p.iterrows():
     ret_date = parse_return_date(news_p, updated_at[:10])
 
     hist_entries = player_gw_hist.get(eid, [])
-    starts_mins_all = [h['min'] for _, h in hist_entries if h['min'] >= 46]
+    starts_mins_all = [min(90, h['min']) for _, h in hist_entries if h['min'] >= 46]
     subs_mins_all = [h['min'] for _, h in hist_entries if 0 < h['min'] < 46]
 
     # Dwumodalny rozkład minut (p_start, m_start, p_sub, m_sub)
@@ -920,9 +962,13 @@ for _, p in df_p.iterrows():
         else:
             r_start_l5, r_sub_l5 = r_start_sez, r_sub_sez
 
+        n_played_all = len([1 for _, h in hist_entries if h['min'] > 0])
         if chance_p >= 75 and last_min >= 60 and starts_l5 > 0:
             r_start_active = min(1.0, starts_l5 / max(1.0, float(played_l5)))
             p_start = 0.35 * r_start_sez + 0.65 * r_start_active
+        elif played_l5 == 0 and status_p != 'a' and n_st_all >= 3 and n_played_all > 0:
+            r_start_when_fit = min(1.0, n_st_all / float(n_played_all))
+            p_start = 0.45 * r_start_sez + 0.55 * r_start_when_fit
         elif chance_p == 100 and last_min == 0 and starts_l5 >= 2 and r_start_sez >= 0.70:
             p_start = 0.65 * r_start_sez + 0.35 * r_start_l5
         else:
@@ -957,10 +1003,23 @@ for _, p in df_p.iterrows():
             w_xa_sum += w * h['xa']
             w_dc_sum += w * h['dc']
             w_sv_sum += w * h['sv']
-        npxg90_eff = (w_npxg_sum + pr['xg'] * (PRIOR_ATK / 90.0)) / ((w_min_sum + PRIOR_ATK) / 90.0)
-        xa90_eff = (w_xa_sum + pr['xa'] * (PRIOR_ATK / 90.0)) / ((w_min_sum + PRIOR_ATK) / 90.0)
-        defcon90_eff = (w_dc_sum + pr['dc'] * (PRIOR_DC / 90.0)) / ((w_min_sum + PRIOR_DC) / 90.0)
-        saves90_eff = (w_sv_sum + pr['sv'] * (PRIOR_DC / 90.0)) / ((w_min_sum + PRIOR_DC) / 90.0)
+        if w_min_sum > 0.0 and minuty > 0.0:
+            ewma_m90 = w_min_sum / 90.0
+            act_m90 = minuty / 90.0
+            npxg90_ewma = w_npxg_sum / ewma_m90
+            xa90_ewma = w_xa_sum / ewma_m90
+            defcon90_ewma = w_dc_sum / ewma_m90
+            saves90_ewma = w_sv_sum / ewma_m90
+
+            npxg90_eff = (npxg90_ewma * act_m90 + pr['xg'] * (PRIOR_ATK / 90.0)) / (act_m90 + (PRIOR_ATK / 90.0))
+            xa90_eff = (xa90_ewma * act_m90 + pr['xa'] * (PRIOR_ATK / 90.0)) / (act_m90 + (PRIOR_ATK / 90.0))
+            defcon90_eff = (defcon90_ewma * act_m90 + pr['dc'] * (PRIOR_DC / 90.0)) / (act_m90 + (PRIOR_DC / 90.0))
+            saves90_eff = (saves90_ewma * act_m90 + pr['sv'] * (PRIOR_DC / 90.0)) / (act_m90 + (PRIOR_DC / 90.0))
+        else:
+            npxg90_eff = (float(p['NPxG']) + pr['xg'] * (PRIOR_ATK / 90.0)) / ((minuty + PRIOR_ATK) / 90.0)
+            xa90_eff = (float(p['xA']) + pr['xa'] * (PRIOR_ATK / 90.0)) / ((minuty + PRIOR_ATK) / 90.0)
+            defcon90_eff = (float(p['DefCon']) + pr['dc'] * (PRIOR_DC / 90.0)) / ((minuty + PRIOR_DC) / 90.0)
+            saves90_eff = (float(p['Obrony']) + pr['sv'] * (PRIOR_DC / 90.0)) / ((minuty + PRIOR_DC) / 90.0)
     else:
         npxg90_eff = (float(p['NPxG']) + pr['xg'] * (PRIOR_ATK / 90.0)) / ((minuty + PRIOR_ATK) / 90.0)
         xa90_eff = (float(p['xA']) + pr['xa'] * (PRIOR_ATK / 90.0)) / ((minuty + PRIOR_ATK) / 90.0)
@@ -981,11 +1040,66 @@ for _, p in df_p.iterrows():
         yc_risk = 'YC9'
 
     p_yc_match = 1.0 - math.exp(-yc90_eff * (x_mins_base / 90.0))
-    susp_queue = []
+    ban_queue = [0.0, 0.0]
+    prob_at_risk = 1.0
 
     gw_xpts_dict = {}
     gw_details = {}
     for gw_num in planer_gws:
+        fx = team_fixtures.get(klub, {}).get(gw_num, {'text': '', 'opp': '', 'ha': '', 'fdr_atk': 0, 'fdr_def': 0, 'matches': []})
+        avail_base = calc_gw_avail(status_p, chance_p, ret_date, gw_num)
+
+        tot_brk = [0.0] * 9
+        tot_var = 0.0
+        tot_cs_var = 0.0
+        cs_list = []
+        xgc_sum = 0.0
+        first_exp_g = 0.0
+        first_xgc = 0.0
+
+        if fx['matches']:
+            for m_idx, (o, h) in enumerate(fx['matches']):
+                p_susp_match = min(0.95, ban_queue[0])
+                ban_queue[0] = ban_queue[1]
+                ban_queue[1] = 0.0
+                avail = avail_base * (1.0 - p_susp_match)
+
+                m_brk, m_cs, m_xgc, m_var, m_cs_sd, m_exp_g = calc_match_xpts(
+                    poz, p_start, m_start, p_sub, m_sub, avail, npxg90_eff, xa90_eff,
+                    defcon90_eff, saves90_eff, bonus90_eff, yc90_eff, rc90_eff,
+                    xgc90_team, o, h, is_pen=is_pen_p
+                )
+                if m_idx == 0:
+                    first_exp_g = m_exp_g
+                    first_xgc = m_xgc
+                for k_i in range(9):
+                    tot_brk[k_i] += m_brk[k_i]
+                tot_var += m_var
+                tot_cs_var += m_cs_sd * m_cs_sd
+                cs_list.append(m_cs)
+                xgc_sum += m_xgc
+
+                if avail > 0.05 and x_mins_base > 10.0:
+                    if zk_p == 4 and gw_num <= 19:
+                        p_trig = prob_at_risk * avail_base * p_yc_match
+                        prob_at_risk *= (1.0 - avail_base * p_yc_match)
+                        ban_queue[0] += p_trig
+                    elif zk_p == 9 and gw_num <= 32:
+                        p_trig = prob_at_risk * avail_base * p_yc_match
+                        prob_at_risk *= (1.0 - avail_base * p_yc_match)
+                        ban_queue[0] += p_trig
+                        ban_queue[1] += p_trig
+
+        gw_tot = sum(tot_brk)
+        cs_gw = (1.0 - float(np.prod([1.0 - c for c in cs_list]))) if cs_list else 0.0
+        brk_round = [round(v, 2) for v in tot_brk]
+        gw_sd = round(math.sqrt(max(0.0, tot_var)), 2)
+        gw_cs_sd = round(math.sqrt(max(0.0, tot_cs_var)), 2)
+        gw_xpts_dict[str(gw_num)] = {'t': round(gw_tot, 2), 'b': brk_round, 'v': round(tot_var, 2), 'cv': gw_cs_sd}
+        gw_details[gw_num] = {
+            'fx': fx, 'tot': gw_tot, 'brk': brk_round, 'cs': cs_gw,
+            'xgc': xgc_sum, 'sd': gw_sd, 'exp_g1': first_exp_g, 'xgc1': first_xgc
+        }
         fx = team_fixtures.get(klub, {}).get(gw_num, {'text': '', 'opp': '', 'ha': '', 'fdr_atk': 0, 'fdr_def': 0, 'matches': []})
         avail_base = calc_gw_avail(status_p, chance_p, ret_date, gw_num)
 
@@ -1041,13 +1155,13 @@ for _, p in df_p.iterrows():
         'xm': int(round(x_mins_base)),
         'gws': gw_xpts_dict
     }
-    # Skaner BUK (normalizacja pod pojedynczy mecz w DGW!)
+    # Skaner BUK (ocena pierwszego meczu w kolejce bez kary -2 za pudło karnego)
     if minuty >= 90.0 and poz in ('DEF', 'MID', 'FWD'):
-        gd1_b = gw_details.get(rolling_gws[0], {'fx': {'text': 'BLANK', 'opp': '', 'ha': '', 'fdr_atk': 0, 'matches': []}, 'brk': [0.0]*9, 'xgc': 0.0}) if rolling_gws else {'fx': {'text': 'BLANK', 'opp': '', 'ha': '', 'fdr_atk': 0, 'matches': []}, 'brk': [0.0]*9, 'xgc': 0.0}
+        empty_gd = {'fx': {'text': 'BLANK', 'opp': '', 'ha': '', 'fdr_atk': 0, 'matches': []}, 'brk': [0.0]*9, 'xgc': 0.0, 'exp_g1': 0.0, 'xgc1': 0.0}
+        gd1_b = gw_details.get(rolling_gws[0], empty_gd) if rolling_gws else empty_gd
         fx1_b = gd1_b['fx']
         opp1_b = fx1_b['opp']
-        n_matches_b = max(1, len(fx1_b.get('matches', [])))
-        xgc_opp_b = round(float(gd1_b['xgc']) / n_matches_b, 2)
+        xgc_opp_b = round(float(gd1_b.get('xgc1', 0.0)), 2)
         ppda_opp_b = round(float(short_to_ppda.get(opp1_b, 0.0)), 2) if opp1_b else 0.0
         xg_tot_b = float(p['xG'])
         g_tot_b = int(p['G'])
@@ -1055,7 +1169,7 @@ for _, p in df_p.iterrows():
         g90_b = (g_tot_b / minuty) * 90.0
         def90_b = xg90_b - g90_b
         deftot_b = xg_tot_b - g_tot_b
-        exp_g1_b = (float(gd1_b['brk'][1]) / GOAL_PTS.get(poz, 4.0)) / n_matches_b
+        exp_g1_b = float(gd1_b.get('exp_g1', 0.0))
         p_goal_b = (1.0 - math.exp(-exp_g1_b)) * 100.0 if exp_g1_b > 0 else 0.0
         fair_odds_b = round(100.0 / p_goal_b, 2) if p_goal_b >= 1.0 else 0.0
         has_fix_b = bool(fx1_b.get('matches'))
@@ -1224,8 +1338,12 @@ aw_vals = [0.0 if at_vals[i] == 0 else float(np.mean(at_vals[i:min(38, i+5)])) f
 avg_fh_1, std_fh_1, med_fh_1, avg_wc_1, std_wc_1 = _calc_half_stats(at_vals[:19], aw_vals[:19])
 avg_fh_2, std_fh_2, med_fh_2, avg_wc_2, std_wc_2 = _calc_half_stats(at_vals[19:], aw_vals[19:])
 
-avg_at_19, std_at_19, med_at_37 = avg_fh_1, std_fh_1, med_fh_1
-avg_aw_37, std_aw_37 = avg_wc_1, std_wc_1
+if next_gw_num <= 19:
+    avg_at_19, std_at_19, med_at_37 = avg_fh_1, std_fh_1, med_fh_1
+    avg_aw_37, std_aw_37 = avg_wc_1, std_wc_1
+else:
+    avg_at_19, std_at_19, med_at_37 = avg_fh_2, std_fh_2, med_fh_2
+    avg_aw_37, std_aw_37 = avg_wc_2, std_wc_2
 
 scanner_rows = []
 for i in range(38):
@@ -1246,9 +1364,9 @@ for i in range(38):
     req_good = max(1, int(math.ceil(len(window_5) * 0.6)))
     cnt_good = sum(1 for x in window_5 if x >= med_fh)
     if aw_v == 0: wc_verdict = "⏳ Trwa zbieranie danych..."
+    elif len(window_5) <= 2: wc_verdict = "🏁 Końcówka sezonu (1–2 GW do końca)"
     elif aw_v >= (avg_wc + std_wc) and cnt_good >= req_good: wc_verdict = "💣 ODPALAJ WILDCARD!"
     elif aw_v >= avg_wc and cnt_good >= req_good: wc_verdict = "✅ Długoterminowa autostrada"
-    elif len(window_5) <= 2: wc_verdict = "🏁 Końcówka sezonu (1–2 GW do końca)"
     else: wc_verdict = "⚠️ Trudny kalendarz (Nie używaj WC)"
 
     scanner_rows.append({
@@ -2196,7 +2314,7 @@ function normStr(s) {{
     .replace(/œ/g, 'oe')
     .replace(/þ/g, 'th')
     .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\\u0300-\\u036f]/g, '')
     .trim();
 }}
 
