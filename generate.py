@@ -95,7 +95,6 @@ def pobierz_strzelone_karne_fotmob(df_catalog, headers):
     except Exception as e:
         print(f"Ostrzeżenie: FotMob niedostępny ({e}) — używam danych tylko z FPL API.")
     return pen_scored_map
-```[cite: 86]
 def norm_txt(s):
     s = str(s or '').lower().strip()
     repl = {
@@ -266,7 +265,6 @@ pen_att_total_col = df_p['id'].map(
 ).astype(float)
 
 df_p['NPxG'] = np.maximum(0.0, df_p['xG'] - pen_att_total_col * 0.78)
-```[cite: 86]
 
 ### Sprawdzenie po zmianie
 df_p['xA'] = safe_num_col(elements_df, 'expected_assists', 0.0)
