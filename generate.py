@@ -1201,9 +1201,9 @@ for _, p in df_p.iterrows():
         'is_pen': int(p['is_pen']), 'is_setp': int(p['is_setp'])
     })
 
-# Dynamiczna kalibracja progów Radaru osobno dla każdej pozycji (top 20% = Priorytet, środek = Dobra, dół 35% = Pozbądź się)
+# Dynamiczna kalibracja progów Radaru osobno dla każdej pozycji (przeskalowane pod GW_DECAY = 0.88)
 radar_floors = {
-    'GKP': (20.0, 16.0), 'DEF': (22.0, 17.0), 'MID': (26.0, 19.0), 'FWD': (26.0, 19.0)
+    'GKP': (15.0, 12.0), 'DEF': (16.5, 12.5), 'MID': (19.5, 14.0), 'FWD': (19.5, 14.0)
 }
 radar_cuts = {}
 for pz in ['GKP', 'DEF', 'MID', 'FWD']:
@@ -2198,10 +2198,13 @@ function buildXptsReceiptHtml(brk, title, total, extraNote, sdVal) {{
 
 function buildXpts6Html(list, playerName, total) {{
   let rows = '';
+  let rawSum = 0;
   (list || []).forEach(it => {{
-    rows += `<div>${{escHtml(it.gw)}} (${{escHtml(it.fx)}})</div><div class="tip-val tip-pos">${{Number(it.xp).toFixed(2)}}</div>`;
+    const v = Number(it.xp);
+    rawSum += v;
+    rows += `<div>${{escHtml(it.gw)}} (${{escHtml(it.fx)}})</div><div class="tip-val tip-pos">${{v.toFixed(2)}}</div>`;
   }});
-  return `<div class="tip-title">${{escHtml(playerName)}} — 6 kolejek</div><div class="tip-grid">${{rows}}</div><div class="tip-total"><span>Suma 6 GW</span><span>${{Number(total).toFixed(2)}} pkt</span></div>`;
+  return `<div class="tip-title">${{escHtml(playerName)}} — 6 kolejek</div><div class="tip-grid">${{rows}}</div><div class="tip-total"><span>Suma 6 GW (zdyskont.)</span><span>${{Number(total).toFixed(2)}} pkt</span></div><span class="tip-muted">Surowa suma bez dyskonta (×0.88/GW): ${{rawSum.toFixed(2)}} pkt</span>`;
 }}
 
 function xptsTierClass(v) {{
