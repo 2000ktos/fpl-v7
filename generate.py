@@ -36,6 +36,66 @@ def pobierz_ppda_oppda():
         'SUN': {'PPDA': 10.77, 'OPPDA': 9.25},
     }
 
+def pobierz_strzelone_karne_fotmob(df_catalog, headers):
+    pen_scored_map = {}
+    try:
+        r_lg = requests.get("https://www.fotmob.com/api/leagues?id=47", headers=headers, timeout=12)
+        r_lg.raise_for_status()
+        lg_data = r_lg.json()
+
+        stats_players = lg_data.get("stats", {}).get("players", [])
+        pen_url = None
+        for block in stats_players:
+            hdr = str(block.get("header", "")).lower()
+            if "penalt" in hdr and "scored" in hdr:
+                pen_url = block.get("fetchAllUrl")
+                break
+        if not pen_url:
+            for block in stats_players:
+                if "penalt" in str(block.get("header", "")).lower():
+                    pen_url = block.get("fetchAllUrl")
+                    break
+
+        if not pen_url:
+            print("Ostrzeżenie FotMob: nie znaleziono zakładki rzutów karnych.")
+            return pen_scored_map
+
+        if pen_url.startswith("/"):
+            pen_url = "https://www.fotmob.com" + pen_url
+
+        r_pen = requests.get(pen_url, headers=headers, timeout=12)
+        r_pen.raise_for_status()
+        pen_json = r_pen.json()
+
+        stat_list = pen_json.get("TopLists", [{}])[0].get("StatList", [])
+        matched_cnt = 0
+        for item in stat_list:
+            p_name = str(item.get("ParticipantName", "")).strip()
+            val = int(float(item.get("StatValue", 0) or 0))
+            if not p_name or val <= 0:
+                continue
+
+            q = norm_txt(p_name)
+            q_alt = q.replace("dj", "d")
+            exact = df_catalog[
+                df_catalog["player"].map(norm_txt).isin([q, q_alt]) |
+                df_catalog["web_name"].map(norm_txt).isin([q, q_alt])
+            ]
+            if len(exact) == 1:
+                pen_scored_map[int(exact.index[0])] = val
+                matched_cnt += 1
+            elif len(exact) > 1:
+                t_name = norm_txt(item.get("TeamName", ""))
+                sub_t = exact[exact["team"].map(norm_txt).str.contains(t_name[:5], na=False)]
+                if len(sub_t) == 1:
+                    pen_scored_map[int(sub_t.index[0])] = val
+                    matched_cnt += 1
+
+        print(f"Dopasowano strzelone rzuty karne z FotMob dla {matched_cnt} wykonawców.")
+    except Exception as e:
+        print(f"Ostrzeżenie: FotMob niedostępny ({e}) — używam danych tylko z FPL API.")
+    return pen_scored_map
+```[cite: 86]
 def norm_txt(s):
     s = str(s or '').lower().strip()
     repl = {
@@ -80,9 +140,9 @@ else:
     curr_ev = events_df[events_df['is_current'] == True]
     next_gw_num = min(int(curr_ev['id'].iloc[0]) + 1, 38) if not curr_ev.empty else 1
 
-# ==============================================================================
+
 # POBIERANIE FORMY Z OSTATNICH 5 ZAKOŃCZONYCH KOLEJEK (L5)
-# ==============================================================================
+
 finished_gw_ids = sorted(events_df[events_df['finished'] == True]['id'].astype(int).tolist())
 curr_ev_l5 = events_df[events_df['is_current'] == True]
 curr_gw_id = int(curr_ev_l5['id'].iloc[0]) if not curr_ev_l5.empty else None
@@ -197,22 +257,19 @@ df_p['min'] = safe_num_col(elements_df, 'minutes', 0).astype(int)
 df_p['G'] = safe_num_col(elements_df, 'goals_scored', 0).astype(int)
 df_p['A'] = safe_num_col(elements_df, 'assists', 0).astype(int)
 df_p['xG'] = safe_num_col(elements_df, 'expected_goals', 0.0)
-pen_att_hist_map = {
-    eid: sum(h.get('pen_att', 0) for _, h in entries)
-    for eid, entries in player_gw_hist.items()
-}
-pen_att_col = df_p['id'].map(lambda i: pen_att_hist_map.get(int(i), 0)).astype(float)
-has_live_hist = any(gw_live_raw.get(g) for g in all_hist_gws)
-if has_live_hist:
-    df_p['NPxG'] = np.maximum(0.0, df_p['xG'] - pen_att_col * 0.78)
-else:
-    is_pen_tmp = (safe_num_col(elements_df, 'penalties_order', 0) == 1)
-    pen_xG_est = np.where(
-        is_pen_tmp,
-        np.minimum(df_p['xG'] * 0.45, (df_p['min'] / 90.0) * 0.14 * 0.78),
-        safe_num_col(elements_df, 'penalties_missed', 0) * 0.78
-    )
-    df_p['NPxG'] = np.maximum(0.0, df_p['xG'] - pen_xG_est)
+df_p_indexed = df_p.set_index('id')
+fotmob_pen_scored = pobierz_strzelone_karne_fotmob(df_p_indexed, headers)
+fpl_pen_missed = dict(zip(df_p['id'], safe_num_col(elements_df, 'penalties_missed', 0).astype(int)))
+
+pen_att_total_col = df_p['id'].map(
+    lambda i: fotmob_pen_scored.get(int(i), 0) + fpl_pen_missed.get(int(i), 0)
+).astype(float)
+
+df_p['NPxG'] = np.maximum(0.0, df_p['xG'] - pen_att_total_col * 0.78)
+```[cite: 86]
+
+### Sprawdzenie po zmianie
+Uruchom skrypt i sprawdź w konsoli wiersz `Dopasowano strzelone rzuty karne z FotMob dla ... wykonawców.`. Następnie otwórz `index.html`, przejdź do zakładki **2. Tabela Piłkarzy** i wyszukaj zawodników wykonujących karne — kolumna `NPxG` powinna być pomniejszona o `0.78` za każde trafione i niestrzelone uderzenie z 11 metrów[cite: 86].
 df_p['xA'] = safe_num_col(elements_df, 'expected_assists', 0.0)
 df_p['xGChain'] = (
     safe_num_col(elements_df, 'expected_goal_involvements', 0.0)
