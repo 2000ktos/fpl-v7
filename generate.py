@@ -269,7 +269,6 @@ df_p['NPxG'] = np.maximum(0.0, df_p['xG'] - pen_att_total_col * 0.78)
 ```[cite: 86]
 
 ### Sprawdzenie po zmianie
-Uruchom skrypt i sprawdź w konsoli wiersz `Dopasowano strzelone rzuty karne z FotMob dla ... wykonawców.`. Następnie otwórz `index.html`, przejdź do zakładki **2. Tabela Piłkarzy** i wyszukaj zawodników wykonujących karne — kolumna `NPxG` powinna być pomniejszona o `0.78` za każde trafione i niestrzelone uderzenie z 11 metrów[cite: 86].
 df_p['xA'] = safe_num_col(elements_df, 'expected_assists', 0.0)
 df_p['xGChain'] = (
     safe_num_col(elements_df, 'expected_goal_involvements', 0.0)
