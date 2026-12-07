@@ -527,7 +527,7 @@ for _, t_row in teams_df.sort_values('name').iterrows():
 
                 opp_m_cnt = float(short_to_matches.get(opp, 0.0))
                 opp_npxga_90 = (short_to_npxga.get(opp, 0.0) / opp_m_cnt) if opp_m_cnt > 0 else 0.0
-                c_score += t_npxg_90 * opp_npxga_90 * (1.15 if ha == "H" else 0.85) / 1.5
+                c_score += t_npxg_90 * opp_npxga_90 * (1.10 if ha == "H" else 0.90) / 1.5
 
             cell_obj = {
                 'text': " + ".join(parts),
@@ -549,9 +549,9 @@ for _, t_row in teams_df.sort_values('name').iterrows():
     fdr_matrix.append(row_fdr)
     chip_matrix.append(row_chip)
 # ==============================================================================
-# 4. SILNIK EXPECTED POINTS (xPts — 8 SKŁADNIKÓW) + KOKPIT + PLANER 12GW
+# 4. SILNIK EXPECTED POINTS (xPts — 9 SKŁADNIKÓW) + KOKPIT + PLANER 12GW
 # ==============================================================================
-print("4/5 Przeliczanie silnika xPts (8 składników), Kokpitu i Skanera...")
+print("4/5 Przeliczanie silnika xPts (9 składników), Kokpitu i Skanera...")
 
 def nb_tail(k_min, mu, disp=1.7):
     if mu <= 0.0:
@@ -626,7 +626,7 @@ for pz in ['GKP', 'DEF', 'MID', 'FWD']:
     if len(sub) >= 5 and sub['min'].sum() >= 90:
         m90 = sub['min'].sum() / 90.0
         pos_priors[pz] = {
-            'xg': float(sub['xG'].sum() / m90),
+            'xg': float(sub['NPxG'].sum() / m90),
             'xa': float(sub['xA'].sum() / m90),
             'dc': float(sub['DefCon'].sum() / m90),
             'sv': float(sub['Obrony'].sum() / m90),
@@ -941,15 +941,19 @@ for _, p in df_p.iterrows():
         else:
             r_start_l5, r_sub_l5 = r_start_sez, r_sub_sez
 
+        r_start_healthy = min(0.95, n_st_all / float(n_played_all)) if n_played_all > 0 else 0.0
+        is_returning_nailed = (
+            played_l5 == 0 and n_st_all >= 3 and n_played_all > 0 and
+            (status_p != 'a' or (n_st_all >= 6 and r_start_healthy >= 0.80))
+        )
         if chance_p >= 75 and last_min >= 60 and starts_l5 > 0:
             r_start_active = min(1.0, starts_l5 / max(1.0, float(played_l5)))
             p_start = 0.35 * r_start_sez + 0.65 * r_start_active
+        elif is_returning_nailed:
+            # Ochrona starterów wracających po dłuższej pauzie (również po zdjęciu flagi na 'a')
+            p_start = 0.50 * r_start_healthy + 0.50 * r_start_sez
         elif chance_p == 100 and last_min == 0 and starts_l5 >= 2 and r_start_sez >= 0.70:
             p_start = 0.65 * r_start_sez + 0.35 * r_start_l5
-        elif played_l5 == 0 and status_p != 'a' and n_st_all >= 3 and n_played_all > 0:
-            # Ochrona starterów wracających po dłuższej pauzie (≥5 kolejek bez gry)
-            r_start_healthy = min(0.95, n_st_all / float(n_played_all))
-            p_start = 0.50 * r_start_healthy + 0.50 * r_start_sez
         else:
             p_start = 0.35 * r_start_sez + 0.65 * r_start_l5
 
@@ -970,11 +974,12 @@ for _, p in df_p.iterrows():
     xa_l5 = float(p['xa_l5'])
     played_hist = [(gw_id, h) for gw_id, h in hist_entries if h['min'] > 0]
     if played_hist and minuty > 0:
-        n_h = len(played_hist)
+        tid_p = int(p['team_id'])
+        ref_gw_ewma = curr_gw_id if (curr_gw_id and tid_p in teams_played_curr_gw) else (finished_gw_ids[-1] if finished_gw_ids else played_hist[-1][0])
         w_min_sum = 0.0
         w_npxg_sum, w_xa_sum, w_dc_sum, w_sv_sum = 0.0, 0.0, 0.0, 0.0
-        for idx_h, (_, h) in enumerate(played_hist):
-            age = (n_h - 1) - idx_h
+        for gw_id_h, h in played_hist:
+            age = max(0, ref_gw_ewma - gw_id_h)
             w = math.exp(-ewma_lam * age)
             w_min_sum += w * h['min']
             npxg_h = max(0.0, h['xg'] - h['pen_att'] * 0.78)
@@ -1009,16 +1014,13 @@ for _, p in df_p.iterrows():
 
     p_yc_match = 1.0 - math.exp(-yc90_eff * (x_mins_base / 90.0))
     prob_at_risk = 1.0 if yc_risk else 0.0
-    ban_queue = []
+    ban_queue = [0.0, 0.0]
 
     gw_xpts_dict = {}
     gw_details = {}
     for gw_num in planer_gws:
         fx = team_fixtures.get(klub, {}).get(gw_num, {'text': '', 'opp': '', 'ha': '', 'fdr_atk': 0, 'fdr_def': 0, 'matches': []})
         avail_base = calc_gw_avail(status_p, chance_p, ret_date, gw_num)
-
-        susp_prob_now = min(0.95, ban_queue.pop(0)) if ban_queue else 0.0
-        avail = avail_base * (1.0 - susp_prob_now)
 
         tot_brk = [0.0] * 9
         tot_var = 0.0
@@ -1029,6 +1031,11 @@ for _, p in df_p.iterrows():
         xgc1_gw = 0.0
         if fx['matches']:
             for m_idx, (o, h) in enumerate(fx['matches']):
+                p_susp_match = min(0.95, ban_queue[0])
+                ban_queue[0] = ban_queue[1]
+                ban_queue[1] = 0.0
+                avail = avail_base * (1.0 - p_susp_match)
+
                 m_brk, m_cs, m_xgc, m_var, m_cs_sd, m_exp_g = calc_match_xpts(
                     poz, p_start, m_start, p_sub, m_sub, avail, npxg90_eff, xa90_eff,
                     defcon90_eff, saves90_eff, bonus90_eff, yc90_eff, rc90_eff,
@@ -1044,19 +1051,14 @@ for _, p in df_p.iterrows():
                     exp_g1_gw = m_exp_g
                     xgc1_gw = m_xgc
 
-                if prob_at_risk > 0.001 and avail > 0.1 and x_mins_base > 10.0:
+                if prob_at_risk > 0.001 and avail_base > 0.1 and x_mins_base > 10.0:
                     if yc_risk == 'YC4' and gw_num <= 19:
-                        p_trig = prob_at_risk * avail * p_yc_match
+                        p_trig = prob_at_risk * avail_base * p_yc_match
                         prob_at_risk = max(0.0, prob_at_risk - p_trig)
-                        if len(ban_queue) < 1:
-                            ban_queue.append(p_trig)
-                        else:
-                            ban_queue[0] += p_trig
+                        ban_queue[0] += p_trig
                     elif yc_risk == 'YC9' and gw_num <= 32:
-                        p_trig = prob_at_risk * avail * p_yc_match
+                        p_trig = prob_at_risk * avail_base * p_yc_match
                         prob_at_risk = max(0.0, prob_at_risk - p_trig)
-                        while len(ban_queue) < 2:
-                            ban_queue.append(0.0)
                         ban_queue[0] += p_trig
                         ban_queue[1] += p_trig
 
@@ -1139,9 +1141,9 @@ for _, p in df_p.iterrows():
     elif poz == "DEF": w1 = "🔥 Elita" if xgi90 >= 0.25 else ("✅ Grywalny" if xgi90 >= 0.1 else "❌ Odrzuć")
     else: w1 = "🧤 Bramkarz"
 
-    ocena_obr = "Brak Danych" if xgc90_team == 0 else ("🛡️ Mur (xGC < 1.30)" if xgc90_team <= 1.3 else "⚠️ Dziurawi")
+    ocena_obr = "Brak Danych" if (club_m <= 0 or xgc90_team == 0) else ("🛡️ Mur (xGC < 1.30)" if xgc90_team <= 1.3 else "⚠️ Dziurawi")
 
-    if poz in ["DEF", "GKP"]: w2 = "✅ Solidny Tył" if xgc90_team <= 1.3 else "❌ Dziurawa obrona"
+    if poz in ["DEF", "GKP"]: w2 = "Brak Danych" if club_m <= 0 else ("✅ Solidny Tył" if xgc90_team <= 1.3 else "❌ Dziurawa obrona")
     elif poz in ["MID", "FWD"]: w2 = "🔥 Elita!" if xgi90 >= 0.5 else ("✅ Grywalny" if xgi90 >= 0.35 else "❌ Za słabe xGI")
     else: w2 = "❓ Zła pozycja"
 
@@ -1236,7 +1238,7 @@ kokpit_rows.sort(key=lambda x: x['xPts_6GW'], reverse=True)
 at_vals, top5_labels = [], []
 for gw_i in range(1, 39):
     sorted_clubs = sorted(chip_scores_by_gw[gw_i], key=lambda x: x[2], reverse=True)
-    if total_club_matches < 50:
+    if total_club_matches < 100:
         at_vals.append(0.0)
         top5_labels.append("—")
     else:
@@ -1393,23 +1395,35 @@ for _kr in kokpit_rows:
 if 'buk_rows' in globals():
     for _br in buk_rows:
         _br['FDR_Atk'] = _match_fdr_from_text(_br.get('Mecz'), '', '', _short_fdr_atk)
+def _safe_json_clean(obj):
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else 0.0
+    if isinstance(obj, dict):
+        return {k: _safe_json_clean(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_safe_json_clean(v) for v in obj]
+    return obj
+
+def _safe_json_dumps(obj):
+    return json.dumps(_safe_json_clean(obj), allow_nan=False)
+
 json_pl = df_pl_out.to_json(orient='records')
 json_players = df_players_out.to_json(orient='records')
 json_catalog = df_all_catalog.to_json(orient='records')
-json_fdr = json.dumps(fdr_matrix)
-json_team_fix_short = json.dumps(team_fixtures_short)
-json_gw_meta = json.dumps(gw_meta)
+json_fdr = _safe_json_dumps(fdr_matrix)
+json_team_fix_short = _safe_json_dumps(team_fixtures_short)
+json_gw_meta = _safe_json_dumps(gw_meta)
 buk_rows.sort(key=lambda x: (x['Setup_Rank'], x['P_Goal'], x['Def_90']), reverse=True)
-json_kokpit = json.dumps(kokpit_rows)
-json_buk = json.dumps(buk_rows)
-json_planer_xpts = json.dumps(planer_xpts_map)
-json_radar_cuts = json.dumps(radar_cuts)
-json_rolling_gws = json.dumps([f"GW{g}" for g in rolling_gws] + [""] * (6 - len(rolling_gws)))
-json_planer_gws = json.dumps(planer_gws)
-json_scanner = json.dumps(scanner_rows)
-json_chip_matrix = json.dumps(chip_matrix)
-json_def_squad = json.dumps(default_planer_squad)
-json_def_targets = json.dumps(default_planer_targets)
+json_kokpit = _safe_json_dumps(kokpit_rows)
+json_buk = _safe_json_dumps(buk_rows)
+json_planer_xpts = _safe_json_dumps(planer_xpts_map)
+json_radar_cuts = _safe_json_dumps(radar_cuts)
+json_rolling_gws = _safe_json_dumps([f"GW{g}" for g in rolling_gws] + [""] * (6 - len(rolling_gws)))
+json_planer_gws = _safe_json_dumps(planer_gws)
+json_scanner = _safe_json_dumps(scanner_rows)
+json_chip_matrix = _safe_json_dumps(chip_matrix)
+json_def_squad = _safe_json_dumps(default_planer_squad)
+json_def_targets = _safe_json_dumps(default_planer_targets)
 
 print("5/5 Budowanie pliku index.html...")
 html_app = f"""<!DOCTYPE html>
@@ -1925,9 +1939,9 @@ html_app = f"""<!DOCTYPE html>
         <div class="scanner-legend-title">ℹ️ Jak działa Skaner BUK?</div>
         <ul>
           <li><b>Niedobór/90 (<code>xG/90 − G/90</code>):</b> pokazuje realną niedoskuteczność na 90 minut (działa także dla graczy z już zdobytymi bramkami). Obok widać <b>Niedobór (sez.)</b> = <code>xG − G</code> dla kontekstu próbki.</li>
-          <li><b>🔥 KANDYDAT NA GOLA:</b> Niedobór/90 &ge; <b>0.25</b> oraz oba warunki rywala: <b>xGC Rywala &gt; {med_npxgc90:.3f}</b> (dziurawa obrona) i <b>PPDA Rywala &lt; {med_ppda:.2f}</b> (wysoki pressing = miejsce na kontry).</li>
-          <li><b>⚡ BLISKI GOLA:</b> Niedobór/90 &ge; <b>0.15</b> oraz spełniony przynajmniej jeden warunek rywala (xGC &gt; mediana lub PPDA &lt; mediana).</li>
-          <li><b>Szansa na gola i Kurs fair:</b> wyliczane z silnika xPts (rozkład Poissona: <code>1 − e<sup>−λ</sup></code>, z uwzględnieniem xMins, formy L5, H/A i xGA rywala). Jeśli u bukmachera kurs na gola jest wyższy niż <b>Kurs fair</b>, typ ma matematyczne value.</li>
+          <li><b>🔥 KANDYDAT NA GOLA:</b> Niedobór/90 &ge; <b>0.25</b> oraz oba warunki rywala (dla 1. meczu kolejki): <b>xGC Rywala &gt; {mean_xgc90:.3f}</b> (średnia ligowa ważona meczami) i <b>PPDA Rywala &lt; {med_ppda:.2f}</b> (wysoki pressing = miejsce na kontry).</li>
+          <li><b>⚡ BLISKI GOLA:</b> Niedobór/90 &ge; <b>0.15</b> oraz spełniony przynajmniej jeden warunek rywala (xGC &gt; średnia ligowa lub PPDA &lt; mediana).</li>
+          <li><b>Szansa na gola i Kurs fair:</b> wyliczane dla 1. meczu kolejki z silnika xPts (rozkład Poissona: <code>1 − e<sup>−λ</sup></code>, z uwzględnieniem dwumodalnego xMins, wygaszania EWMA, rzutów karnych, H/A i xGA rywala). Jeśli u bukmachera kurs na gola jest wyższy niż <b>Kurs fair</b>, typ ma matematyczne value.</li>
         </ul>
       </div>
     </div>
@@ -1975,7 +1989,7 @@ const defaultTargets = {json_def_targets};
 const TIPS = {{
   TOP_L5: {{
     title: 'Okno formy (L5)',
-    body: 'Ostatnie 5 zakończonych kolejek. Silnik xPts łączy ustabilizowany sezon z formą L5 (waga L5 do maks. <b>25%</b> po stabilizacji małej próbki) oraz uwzględnia powroty starterów w xMins.'
+    body: 'Ostatnie 5 zakończonych kolejek do podglądu trendu minut i xGI. Silnik xPts wygładza wszystkie rozegrane mecze ciągłą wagą czasową <b>EWMA</b> (czas połowicznego zaniku = <b>6 meczów</b>) stabilizowaną priorem pozycyjnym oraz uwzględnia powroty starterów w xMins.'
   }},
   TOP_XGC: {{
     title: 'Ligowa mediana xGC/90',
@@ -1988,7 +2002,7 @@ const TIPS = {{
 
   // Zakładka 1: Tabela Premier League
   PL_XG: {{ title: 'xG (Expected Goals)', body: 'Oczekiwane bramki zdobyte. Suma jakości wszystkich oddanych strzałów drużyny.' }},
-  PL_NPXG: {{ title: 'NPxG (Non-Penalty xG)', body: 'Oczekiwane bramki bez rzutów karnych.<span class="tip-muted">Tymczasowo równe xG podczas przerwy Understatu.</span>' }},
+  PL_NPXG: {{ title: 'NPxG (Non-Penalty xG)', body: 'Oczekiwane bramki drużyny bez rzutów karnych (odjęto <code>0.78 ×</code> wykonane karne na bazie danych meczowych FPL API).' }},
   PL_XGA: {{ title: 'xGA (Expected Goals Against)', body: 'Oczekiwane bramki stracone — im niższa wartość, tym szczelniejsza defensywa.' }},
   PL_NPXGA: {{ title: 'NPxGA (Non-Penalty xGA)', body: 'Oczekiwane bramki stracone bez rzutów karnych.<span class="tip-muted">Tymczasowo równe xGA podczas przerwy Understatu.</span>' }},
   PL_PPDA: {{ title: 'PPDA (Intensywność pressingu)', body: 'Liczba podań, na jakie zespół pozwala rywalowi na jego połowie, zanim spróbuje odebrać piłkę. <b>Im niższa wartość, tym agresywniejszy pressing.</b><span class="tip-muted">Tymczasowo zamrożone po GW8 do powrotu Understatu.</span>' }},
@@ -2019,7 +2033,7 @@ const TIPS = {{
   K_XGC_TEAM: {{ title: 'xGC/90 Drużyny', body: 'Średnie oczekiwane bramki tracone przez całą drużynę na mecz. Im niżej, tym szczelniejsza defensywa.' }},
   K_W1: {{ title: 'Werdykt (Atak)', body: 'Ocena czysto ofensywna na bazie xGI90 (pomaga wyłapać również ofensywnych obrońców).' }},
   K_OBR: {{ title: 'Ocena obrony', body: '🛡️ Mur przy xGC/90 ≤ 1.30, powyżej ⚠️ Dziurawi.' }},
-  K_CS: {{ title: 'Szansa na CS (Poisson)', body: 'Prawdopodobieństwo czystego konta w najbliższej kolejce z iloczynowego rozkładu Poissona: (xGA/90 klubu × xG/90 rywala ÷ mediana ligi) z korektą dom/wyjazd.' }},
+  K_CS: {{ title: 'Szansa na CS (Poisson)', body: 'Prawdopodobieństwo czystego konta drużyny z iloczynowego rozkładu Poissona: (xGA/90 klubu × xG/90 rywala ÷ średnia ligowa) z korektą dom/wyjazd (×0.90 / ×1.10); dla zawodnika dodatkowo skalowane czasem ekspozycji >60 min i szansą występu.' }},
   K_XPTS_GW: {{ title: 'xPts GW (Pełna prognoza na najbliższą kolejkę)', body: 'Kompletna prognoza punktów FPL obejmująca <b>9 składników</b>: Występ (dwumodalne xMins START/SUB + flaga kontuzji), Gole (z karnymi), Asysty, CS (także +1 dla MID), kary za 2+ stracone gole, <b>DefCon</b> (rozkład ujemny dwumianowy), <b>Obrony</b> (GKP), <b>Bonus</b> i Kartki.<span class="tip-muted">Najedź na dowolną liczbę w tej kolumnie, aby zobaczyć pełny paragon punktowy!</span>' }},
   K_W2: {{ title: 'Werdykt (Poz)', body: 'Szybka ocena dopasowana do pozycji: dla DEF/GKP patrzy na obronę zespołu, dla MID/FWD na xGI90.' }},
   K_EO: {{ title: 'Status EO (Posiadanie)', body: '🗡️ Super Diff (poniżej 10% posiadania) vs 🛡️ Szablon (od 10% w górę).' }},
@@ -2037,18 +2051,18 @@ const TIPS = {{
 
   // Zakładka 6: Planer
   PLR_STATUS: {{ title: 'Status gracza w Planerze', body: '💎 Premium (bez alarmu sprzedaży), 🪵 Słup (tani rezerwowy, priorytet na ławkę w Auto-ławce), ♻️ Rotacja (oceniany pod kątem terminarza).' }},
-  PLR_DEC: {{ title: 'Decyzja (Alarm xPts i kontuzji)', body: 'Sprawdza dostępność (0%) oraz <b>zdyskontowaną sumę xPts</b> gracza w oknie <b>4 kolejnych kolejek</b>. Alarm zapala się przy spadku poniżej <b>10.5 pkt</b> (GKP/DEF) lub <b>12.5 pkt</b> (MID/FWD).' }},
+  PLR_DEC: {{ title: 'Decyzja (Alarm xPts i kontuzji)', body: 'Sprawdza dostępność (0%) oraz <b>zdyskontowaną sumę xPts</b> (×0.88/GW) w oknie <b>4 kolejnych kolejek</b>. Próg alarmowy skaluje się dynamicznie ceną gracza i długością okna (od ~<b>7.7–12.0 pkt</b> dla GKP/DEF oraz ~<b>8.7–14.6 pkt</b> dla MID/FWD).' }},
   PLR_OUTIN: {{ title: 'Kolumna OUT / IN', body: 'Wpisz numer kolejki sprzedaży (OUT) lub zakupu (IN). Kliknięcie kafelka meczu sadza gracza na ławce (Ł).' }},
   PLR_AUTO: {{ title: '⚡ Auto-ławka (po xPts)', body: 'Automatycznie wybiera optymalną wyjściową 11 na wybraną kolejkę pod <b>najwyższą sumę xPts</b> (z zachowaniem legalnej formacji FPL, sadzając najpierw graczy ze statusem 🪵 Słup i kontuzjowanych 0%).' }},
 
   // Zakładka 7: Skaner BUK
   B_DEF90: {{ title: 'Niedobór/90 (xG/90 − G/90)', body: 'Różnica między oczekiwanym a faktycznym tempem strzelania bramek na 90 min. Dodatnia wartość oznacza, że zawodnik marnuje sytuacje i statystycznie „wisi mu gol”.' }},
   B_DEFTOT: {{ title: 'Niedobór (sezon: xG − G)', body: 'Łączna różnica między sezonowym xG a zdobytymi golami. Pozwala odróżnić duży niedobór po wielu meczach od małej próbki.' }},
-  B_XGC: {{ title: 'xGC Rywala (H/A)', body: 'Oczekiwane bramki tracone przez rywala (z korektą dom/wyjazd). Zielone podświetlenie oznacza wartość <b>powyżej ligowej mediany</b>.' }},
-  B_PPDA: {{ title: 'PPDA Rywala', body: 'Intensywność pressingu rywala. Zielone podświetlenie oznacza wartość <b>poniżej ligowej mediany</b> (wysoki pressing = otwarta gra i miejsce na kontry).' }},
-  B_PGOAL: {{ title: 'Szansa na gola (Poisson)', body: 'Prawdopodobieństwo zdobycia min. 1 gola w najbliższej kolejce z silnika xPts: <b>1 − e<sup>−λ</sup></b> (uwzględnia xMins, formę L5, H/A i xGA rywala).' }},
+  B_XGC: {{ title: 'xGC Rywala (H/A)', body: 'Oczekiwane bramki tracone przez 1. rywala w kolejce (z korektą H/A). Zielone podświetlenie oznacza wartość <b>powyżej średniej ligowej</b> ważonej meczami.' }},
+  B_PPDA: {{ title: 'PPDA Rywala', body: 'Intensywność pressingu 1. rywala w kolejce. Zielone podświetlenie oznacza wartość <b>poniżej ligowej mediany</b> (wysoki pressing = otwarta gra i miejsce na kontry).' }},
+  B_PGOAL: {{ title: 'Szansa na gola (Poisson)', body: 'Prawdopodobieństwo zdobycia min. 1 gola w 1. meczu kolejki z silnika xPts: <b>1 − e<sup>−λ</sup></b> (uwzględnia dwumodalne xMins, EWMA, rzuty karne, H/A i xGA rywala).' }},
   B_ODDS: {{ title: 'Kurs fair (1 / P)', body: 'Uczciwy kurs bukmacherski wynikający z naszego modelu. Jeśli u bukmachera wisi <b>wyższy kurs</b> niż tutaj, typ ma matematyczne value.' }},
-  B_SETUP: {{ title: 'Setup BUK', body: '<b>🔥 KANDYDAT NA GOLA:</b> Niedobór/90 ≥ 0.25 + oba warunki rywala (xGC &gt; mediana i PPDA &lt; mediana).<br><b>⚡ BLISKI GOLA:</b> Niedobór/90 ≥ 0.15 + min. jeden warunek rywala.' }}
+  B_SETUP: {{ title: 'Setup BUK', body: '<b>🔥 KANDYDAT NA GOLA:</b> Niedobór/90 ≥ 0.25 + oba warunki 1. rywala (xGC &gt; średnia ligowa i PPDA &lt; mediana).<br><b>⚡ BLISKI GOLA:</b> Niedobór/90 ≥ 0.15 + min. jeden warunek rywala.' }}
 }};
 
 let pinnedTipEl = null;
