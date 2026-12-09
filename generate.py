@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-PITCH_API_KEY = os.getenv("PITCH_API_KEY", "")
+PITCH_API_KEY = os.getenv("PITCH_API_KEY", "pk_live_6Vy-DgBM2e7dHVqkAxFduFaZQaZRU4C6uPvbGhtpm88")
 PITCH_CACHE_FILE = "pitchapi_cache_v10.json"
 
 # ==============================================================================
