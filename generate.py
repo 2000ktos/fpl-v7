@@ -1214,7 +1214,7 @@ def calc_match_xpts(poz, p_start, m_start, p_sub, m_sub, avail, npxg90_eff, xa90
     cs_sd = math.sqrt(max(0.0, var_def_tot)) if poz in ('GKP', 'DEF', 'MID') else 0.0
     exp_g_tot = w_start * eg_st + w_sub * eg_sb
 
-    return brk, cs_prob_team, opp_xga_ha, var_tot, cs_sd, exp_g_tot
+    return brk, cs_prob_team, opp_npxga_ha, var_tot, cs_sd, exp_g_tot
 
 def get_scenario_for_opp(opp):
     if not opp:
