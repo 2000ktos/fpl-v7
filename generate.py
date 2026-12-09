@@ -11,7 +11,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 PITCH_API_KEY = os.getenv("PITCH_API_KEY", "pk_live_6Vy-DgBM2e7dHVqkAxFduFaZQaZRU4C6uPvbGhtpm88")
-PITCH_CACHE_FILE = "pitchapi_cache_v9.json"
+PITCH_CACHE_FILE = "pitchapi_cache_v10.json"
 
 # ==============================================================================
 # MODUŁ PPDA / OPPDA / NPxG / NPxGA — Żywe dane z PitchAPI (z lokalnym cache)
@@ -298,21 +298,26 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
         to_fetch = [m for m in played_matches if str(m["id"]) not in cache]
         if to_fetch:
             import time as _time
-            print(f"   PitchAPI: pobieranie statystyk dla {len(to_fetch)} nowych meczów...")
+            print(f"   PitchAPI: pobieranie statystyk dla {len(to_fetch)} nowych meczów (z obsługą limitu zapytań)...")
 
             def _get_with_retry(url):
-                for attempt in range(4):
+                for attempt in range(5):
                     try:
-                        _time.sleep(0.12)
-                        resp = requests.get(url, headers=api_headers, timeout=18)
+                        _time.sleep(0.35)
+                        resp = requests.get(url, headers=api_headers, timeout=20)
                         if resp.status_code == 200:
                             return resp
-                        if resp.status_code in (429, 500, 502, 503, 504):
-                            _time.sleep(1.0 * (attempt + 1))
+                        if resp.status_code == 429:
+                            retry_after = resp.headers.get("Retry-After")
+                            wait_s = float(retry_after) + 1.0 if (retry_after and retry_after.isdigit()) else min(62.0, 12.0 * (attempt + 1))
+                            _time.sleep(wait_s)
+                            continue
+                        if resp.status_code in (500, 502, 503, 504):
+                            _time.sleep(2.0 * (attempt + 1))
                             continue
                         return resp
                     except Exception:
-                        _time.sleep(0.8 * (attempt + 1))
+                        _time.sleep(1.5 * (attempt + 1))
                 return None
 
             def _fetch_match_bundle(m_obj):
@@ -333,128 +338,98 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                 # A) Advanced -> PPDA
                 ppda_h, ppda_a = None, None
                 r_adv = _get_with_retry(f"{base_url}/matches/{mid}/advanced")
-                if r_adv is not None and r_adv.status_code == 200:
-                    adv_json = r_adv.json()
-                    t0, t1 = _extract_two_sides(adv_json)
-                    if isinstance(t0, dict) and isinstance(t1, dict):
-                        if not sh_h:
-                            h_name = t0.get("team", {}).get("name", t0.get("name", h_name))
-                            sh_h = _map_pitch_team_to_short(h_name, teams_df)
-                        if not sh_a:
-                            a_name = t1.get("team", {}).get("name", t1.get("name", a_name))
-                            sh_a = _map_pitch_team_to_short(a_name, teams_df)
-                        ppda_h = _deep_find_num(t0, {"ppda"})
-                        ppda_a = _deep_find_num(t1, {"ppda"})
+                if r_adv is None or r_adv.status_code != 200:
+                    return mid, None, None
 
-                # B) Stats -> pełne xG i NPxG (1H + 2H)
-                xg_st_h, xg_st_a = None, None
-                npxg_st_h, npxg_st_a = None, None
-                r_st = _get_with_retry(f"{base_url}/matches/{mid}/stats")
-                if r_st is not None and r_st.status_code == 200:
-                    st_parsed = _parse_pitch_team_stats(r_st.json())
-                    xg_st_h, npxg_st_h = st_parsed[0]["xg"], st_parsed[0]["npxg"]
-                    xg_st_a, npxg_st_a = st_parsed[1]["xg"], st_parsed[1]["npxg"]
+                adv_json = r_adv.json()
+                t0, t1 = _extract_two_sides(adv_json)
+                if isinstance(t0, dict) and isinstance(t1, dict):
+                    if not sh_h:
+                        h_name = t0.get("team", {}).get("name", t0.get("name", h_name))
+                        sh_h = _map_pitch_team_to_short(h_name, teams_df)
+                    if not sh_a:
+                        a_name = t1.get("team", {}).get("name", t1.get("name", a_name))
+                        sh_a = _map_pitch_team_to_short(a_name, teams_df)
+                    ppda_h = _deep_find_num(t0, {"ppda"})
+                    ppda_a = _deep_find_num(t1, {"ppda"})
 
-                # C) Shots -> wyłącznie prawdziwe rzuty karne (nigdy 'penalty_area' / 'penalty_box')
+                # B) Shots -> wszystkie strzały i wyłącznie prawdziwe rzuty karne
+                r_sh = _get_with_retry(f"{base_url}/matches/{mid}/shots")
+                if r_sh is None or r_sh.status_code != 200:
+                    return mid, None, None
+
                 shots_list = []
                 pen_cnt_shots = [0, 0]
                 sum_npxg_shots = [0.0, 0.0]
-                r_sh = _get_with_retry(f"{base_url}/matches/{mid}/shots")
-                if r_sh is not None and r_sh.status_code == 200:
-                    sh_arr = _extract_shots_from_pitch_json(r_sh.json())
-                    for s in sh_arr:
-                        xg_s = float(s.get("expected_goals", s.get("xg", 0.0)) or 0.0)
-                        sit_raw = str(s.get("situation", s.get("shot_type", s.get("type", s.get("sub_type", ""))))).lower().strip()
-                        sit_tok = re.sub(r"[^a-z_]", "", sit_raw)
-                        is_pen_s = bool(s.get("is_penalty", False)) or (sit_tok in ("penalty", "penalty_kick", "pen", "pk"))
-                        is_og = bool(s.get("is_own_goal", False)) or (sit_tok in ("own_goal", "owngoal"))
-                        if is_og:
-                            continue
+                pen_shot_sample = None
 
-                        p_obj = s.get("player", {})
-                        p_name = p_obj.get("name", "") if isinstance(p_obj, dict) else str(s.get("player_name", p_obj or ""))
-                        t_s_id = s.get("team_id") or (s.get("team", {}).get("id") if isinstance(s.get("team"), dict) else None)
-                        t_s_name = s.get("team_name") or (s.get("team", {}).get("name") if isinstance(s.get("team"), dict) else "")
-                        is_home_s = s.get("is_home")
+                sh_arr = _extract_shots_from_pitch_json(r_sh.json())
+                for s in sh_arr:
+                    xg_s = float(s.get("expected_goals", s.get("xg", 0.0)) or 0.0)
+                    sit_raw = str(s.get("situation") or s.get("shot_type") or s.get("type") or s.get("sub_type") or "").lower().strip()
+                    sit_tok = re.sub(r"[^a-z_]", "", sit_raw)
+                    is_pen_s = (s.get("is_penalty") is True) or (sit_tok in ("penalty", "penalty_kick", "pen", "pk"))
+                    is_og = (s.get("is_own_goal") is True) or (sit_tok in ("own_goal", "owngoal"))
+                    if is_og:
+                        continue
 
-                        side_idx = None
-                        if is_home_s is True or (h_id_pitch is not None and t_s_id == h_id_pitch):
+                    if is_pen_s and pen_shot_sample is None:
+                        pen_shot_sample = f"{s.get('player', {}).get('name', '')}: xg={xg_s}, sit={sit_raw}, is_pen={s.get('is_penalty')}"
+
+                    p_obj = s.get("player", {})
+                    p_name = p_obj.get("name", "") if isinstance(p_obj, dict) else str(s.get("player_name", p_obj or ""))
+                    t_s_id = s.get("team_id") or (s.get("team", {}).get("id") if isinstance(s.get("team"), dict) else None)
+                    t_s_name = s.get("team_name") or (s.get("team", {}).get("name") if isinstance(s.get("team"), dict) else "")
+                    is_home_s = s.get("is_home")
+
+                    side_idx = None
+                    if is_home_s is True or (h_id_pitch is not None and t_s_id == h_id_pitch):
+                        side_idx = 0
+                    elif is_home_s is False or (a_id_pitch is not None and t_s_id == a_id_pitch):
+                        side_idx = 1
+                    elif t_s_name:
+                        sh_shot_t = _map_pitch_team_to_short(t_s_name, teams_df)
+                        if sh_shot_t and sh_shot_t == sh_h:
                             side_idx = 0
-                        elif is_home_s is False or (a_id_pitch is not None and t_s_id == a_id_pitch):
+                        elif sh_shot_t and sh_shot_t == sh_a:
                             side_idx = 1
-                        elif t_s_name:
-                            sh_shot_t = _map_pitch_team_to_short(t_s_name, teams_df)
-                            if sh_shot_t and sh_shot_t == sh_h:
-                                side_idx = 0
-                            elif sh_shot_t and sh_shot_t == sh_a:
-                                side_idx = 1
 
-                        if side_idx is not None:
-                            if is_pen_s:
-                                pen_cnt_shots[side_idx] += 1
-                            else:
-                                sum_npxg_shots[side_idx] += xg_s
+                    if side_idx is not None:
+                        if is_pen_s:
+                            pen_cnt_shots[side_idx] += 1
+                        else:
+                            sum_npxg_shots[side_idx] += xg_s
 
-                        if p_name:
-                            shots_list.append({
-                                "p": p_name,
-                                "sh_team": sh_h if side_idx == 0 else (sh_a if side_idx == 1 else ""),
-                                "npxg": 0.0 if is_pen_s else xg_s,
-                                "pen_att": 1 if is_pen_s else 0
-                            })
+                    if p_name:
+                        shots_list.append({
+                            "p": p_name,
+                            "sh_team": sh_h if side_idx == 0 else (sh_a if side_idx == 1 else ""),
+                            "npxg": 0.0 if is_pen_s else xg_s,
+                            "pen_att": 1 if is_pen_s else 0
+                        })
 
-                # Główna detekcja karnych z różnicy (xG - NPxG) w /stats (1 karny ~ 0.76-0.79 xG)
-                pen_h = pen_cnt_shots[0]
-                pen_a = pen_cnt_shots[1]
-                if xg_st_h is not None and npxg_st_h is not None:
-                    diff_h = xg_st_h - npxg_st_h
-                    pen_h = int(round(diff_h / 0.77)) if diff_h > 0.55 else 0
-                if xg_st_a is not None and npxg_st_a is not None:
-                    diff_a = xg_st_a - npxg_st_a
-                    pen_a = int(round(diff_a / 0.77)) if diff_a > 0.55 else 0
-
-                npxg_final_h = npxg_st_h if npxg_st_h is not None else round(sum_npxg_shots[0], 4)
-                npxg_final_a = npxg_st_a if npxg_st_a is not None else round(sum_npxg_shots[1], 4)
-
-                unmapped = []
-                if not sh_h:
-                    unmapped.append(h_name)
-                if not sh_a:
-                    unmapped.append(a_name)
-
-                if not sh_h and not sh_a:
-                    return mid, None, unmapped
+                if not sh_h or not sh_a:
+                    return mid, None, None
 
                 return mid, {
                     "teams": [
-                        {"short": sh_h or "UNK", "ppda": ppda_h, "npxg": npxg_final_h, "pen_taken": pen_h},
-                        {"short": sh_a or "UNK", "ppda": ppda_a, "npxg": npxg_final_a, "pen_taken": pen_a},
+                        {"short": sh_h, "ppda": ppda_h, "npxg": round(sum_npxg_shots[0], 4), "pen_taken": pen_cnt_shots[0]},
+                        {"short": sh_a, "ppda": ppda_a, "npxg": round(sum_npxg_shots[1], 4), "pen_taken": pen_cnt_shots[1]},
                     ],
                     "shots": shots_list
-                }, unmapped
+                }, pen_shot_sample
 
-            unmapped_set = set()
+            logged_pen = False
             with ThreadPoolExecutor(max_workers=2) as pool:
                 futures = [pool.submit(_fetch_match_bundle, m) for m in to_fetch]
                 for fut in as_completed(futures):
                     try:
-                        mid_res, entry, unm = fut.result()
+                        mid_res, entry, pen_samp = fut.result()
                         if entry:
                             cache[mid_res] = entry
-                        for u in unm:
-                            if u:
-                                unmapped_set.add(u)
-                    except Exception:
-                        pass
-
-            if unmapped_set:
-                print(f"   PitchAPI UNMAPPED TEAMS: {sorted(unmapped_set)}")
-                futures = [pool.submit(_fetch_match_bundle, m) for m in to_fetch]
-                for fut in as_completed(futures):
-                    try:
-                        mid_res, entry = fut.result()
-                        if entry:
-                            cache[mid_res] = entry
+                        if not logged_pen and pen_samp:
+                            print(f"   PitchAPI PENALTY SAMPLE: {pen_samp}")
+                            logged_pen = True
                     except Exception:
                         pass
 
@@ -464,7 +439,7 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
             except Exception:
                 pass
 
-        # 3. Agregacja klubów (PPDA, OPPDA, karne wykonane i sprokurowane, pełne NPxG/NPxGA)
+        # 3. Agregacja klubów (PPDA, OPPDA, karne wykonane i sprokurowane)
         agg_clubs = {}
         agg_players_raw = {}
 
@@ -843,10 +818,11 @@ for _, t_row in teams_df.iterrows():
     xga_tot = float(team_id_to_xga90.get(tid, 1.4)) * m_cnt if m_cnt > 0 else 0.0
     npxg_fpl = float(npxg_by_team.get(tid, 0.0)) if m_cnt > 0 else 0.0
 
+    fpl_team_pen_missed = int(safe_num_col(elements_df[elements_df['team'] == tid], 'penalties_missed', 0).sum())
     if skrot in ppda_baza and ppda_baza[skrot].get('matches', 0) > 0:
         ppda_val = float(ppda_baza[skrot]['PPDA'])
         oppda_val = float(ppda_baza[skrot]['OPPDA'])
-        pen_taken_cnt = int(ppda_baza[skrot].get('pen_taken', 0))
+        pen_taken_cnt = max(int(ppda_baza[skrot].get('pen_taken', 0)), fpl_team_pen_missed)
         pen_conc_cnt = int(ppda_baza[skrot].get('pen_conceded', 0))
         npxg_tot = max(0.0, xg_tot - pen_taken_cnt * 0.78) if m_cnt > 0 else 0.0
         npxga_tot = max(0.0, xga_tot - pen_conc_cnt * 0.78) if m_cnt > 0 else 0.0
