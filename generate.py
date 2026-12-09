@@ -794,12 +794,14 @@ DEFAULT_LEAGUE_XGC90 = 1.42
 
 if total_club_matches > 0:
     mean_xgc90 = float(df_clubs['xGA'].sum() / total_club_matches)
+    mean_npxgc90 = float(df_clubs['NPxGA'].sum() / total_club_matches)
     mean_xg90 = float(df_clubs['xG'].sum() / total_club_matches)
     m_denom = df_clubs['matches'].replace(0, 1).astype(float)
     med_npxgc90 = float(np.median(df_clubs['NPxGA'] / m_denom))
     med_xg90 = float(np.median(df_clubs['xG'] / m_denom))
 else:
     mean_xgc90 = DEFAULT_LEAGUE_XGC90
+    mean_npxgc90 = DEFAULT_LEAGUE_XGC90
     mean_xg90 = DEFAULT_LEAGUE_XG90
     med_npxgc90 = DEFAULT_LEAGUE_XGC90
     med_xg90 = DEFAULT_LEAGUE_XG90
@@ -809,7 +811,7 @@ med_ppda = float(np.median(df_clubs['PPDA']))
 
 def calc_takt_xgc90(r):
     m_s = max(float(r['matches']), 1.0)
-    xgc_m = r['xGA'] / m_s
+    xgc_m = r['NPxGA'] / m_s
     ppda = r['PPDA']
     if ppda < 11 and xgc_m < 1.2: mod = 0.85
     elif ppda < 11 and xgc_m >= 1.2: mod = 1.2
@@ -1162,14 +1164,14 @@ def calc_match_xpts(poz, p_start, m_start, p_sub, m_sub, avail, npxg90_eff, xa90
         return [0.0] * 9, 0.0, 0.0, 0.0, 0.0, 0.0
 
     opp_m = float(short_to_matches.get(opp, 0))
-    opp_xga90 = (short_to_xga.get(opp, 0.0) / opp_m) if opp_m > 0 else mean_xgc90
+    opp_npxga90 = (short_to_npxga.get(opp, 0.0) / opp_m) if opp_m > 0 else mean_npxgc90
     opp_xg90 = (short_to_xg.get(opp, 0.0) / opp_m) if opp_m > 0 else mean_xg90
 
     ha_atk = HA_ATK_MULT if ha == "H" else (2.0 - HA_ATK_MULT)
     ha_def = HA_DEF_MULT if ha == "H" else (2.0 - HA_DEF_MULT)
 
-    opp_xga_ha = opp_xga90 * ha_atk
-    atk_mult = max(0.45, min(1.80, opp_xga_ha / max(mean_xgc90, 0.5)))
+    opp_npxga_ha = opp_npxga90 * ha_atk
+    atk_mult = max(0.45, min(1.80, opp_npxga_ha / max(mean_npxgc90, 0.5)))
     pen_mult = max(0.75, min(1.35, atk_mult ** 0.5))
 
     lam_gc_match = max(0.32, ((xgc90_team * opp_xg90) / max(mean_xg90, 0.5)) * ha_def)
@@ -2422,7 +2424,7 @@ const TIPS = {{
   PL_NPXGA: {{ title: 'NPxGA (Non-Penalty xGA)', body: 'Oczekiwane bramki stracone bez rzutów karnych (wyliczone z PitchAPI na podstawie NPxG rywali).' }},
   PL_PPDA: {{ title: 'PPDA (Intensywność pressingu)', body: 'Liczba podań, na jakie zespół pozwala rywalowi na jego połowie, zanim spróbuje odebrać piłkę. <b>Im niższa wartość, tym agresywniejszy pressing.</b><span class="tip-muted">Aktualizowane na żywo z PitchAPI.</span>' }},
   PL_OPPDA: {{ title: 'OPPDA (Odporność na pressing)', body: 'Średnia liczba podań, jaką drużyna wymienia na własnej połowie przed atakiem rywala. <b>Im wyższa wartość</b>, tym łatwiej zespół rozgrywa piłkę.' }},
-  PL_TAKT: {{ title: 'Taktyczne xGC90', body: 'Skorygowane zagrożenie defensywne na mecz (<b>xGA / mecze × mnożnik stylu</b>):<br>• ostry pressing (&lt;11) + szczelna obrona (&lt;1.2) → <b>×0.85</b><br>• ostry pressing (&lt;11) + dziurawa obrona (≥1.2) → <b>×1.20</b><br>• głęboki blok (&gt;14) + szczelna obrona (&lt;1.2) → <b>×0.90</b><br>• głęboki blok (&gt;14) + słaba obrona (≥1.2) → <b>×1.05</b>.' }},
+  PL_TAKT: {{ title: 'Taktyczne xGC90', body: 'Skorygowane zagrożenie defensywne z gry na mecz (<b>NPxGA / mecze × mnożnik stylu</b>):<br>• ostry pressing (&lt;11) + szczelna obrona (&lt;1.2) → <b>×0.85</b><br>• ostry pressing (&lt;11) + dziurawa obrona (≥1.2) → <b>×1.20</b><br>• głęboki blok (&gt;14) + szczelna obrona (&lt;1.2) → <b>×0.90</b><br>• głęboki blok (&gt;14) + słaba obrona (≥1.2) → <b>×1.05</b>.' }},
   PL_XGD: {{ title: 'xGD (Różnica xG na mecz)', body: 'Średnia różnica oczekiwanych bramek na mecz: <b>(NPxG − NPxGA) / mecze</b>. Pokazuje realną siłę netto drużyny.' }},
   PL_FDR: {{ title: 'FDR (Wskaźnik trudności rywala)', body: 'Własny wskaźnik trudności rywala (<b>1 = najłatwiejszy, 5 = najtrudniejszy</b>) liczony na żywo z xGD i pressingu (PPDA).' }},
 
