@@ -1,3 +1,4 @@
+import os
 import requests
 import pandas as pd
 import numpy as np
@@ -5,36 +6,213 @@ import json
 import math
 import re
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+PITCH_API_KEY = os.getenv("PITCH_API_KEY", "pk_live_6Vy-DgBM2e7dHVqkAxFduFaZQaZRU4C6uPvbGhtpm88")
+PITCH_CACHE_FILE = "pitchapi_cache.json"
+
 # ==============================================================================
-# MODUŁ PPDA / OPPDA — Zamrożone prawdziwe dane po GW8
-# Gdy Understat wróci online, podmieniamy WYŁĄCZNIE tę jedną funkcję.
+# MODUŁ PPDA / OPPDA / NPxGA — Żywe dane z PitchAPI (z lokalnym cache meczów)
 # ==============================================================================
-def pobierz_ppda_oppda():
-    return {
-        'MCI': {'PPDA': 8.71,  'OPPDA': 12.57},
-        'ARS': {'PPDA': 9.41,  'OPPDA': 12.99},
-        'BHA': {'PPDA': 6.58,  'OPPDA': 19.30},
-        'LIV': {'PPDA': 8.62,  'OPPDA': 11.52},
-        'CHE': {'PPDA': 14.01, 'OPPDA': 11.00},
-        'BRE': {'PPDA': 7.98,  'OPPDA': 8.49},
-        'LEE': {'PPDA': 8.66,  'OPPDA': 10.23},
-        'NEW': {'PPDA': 9.02,  'OPPDA': 10.76},
-        'AVL': {'PPDA': 14.37, 'OPPDA': 7.76},
-        'HUL': {'PPDA': 15.79, 'OPPDA': 8.03},
-        'EVE': {'PPDA': 14.13, 'OPPDA': 9.86},
-        'IPS': {'PPDA': 12.30, 'OPPDA': 11.64},
-        'BOU': {'PPDA': 9.74,  'OPPDA': 10.15},
-        'TOT': {'PPDA': 7.57,  'OPPDA': 12.21},
-        'FUL': {'PPDA': 10.73, 'OPPDA': 16.81},
-        'MUN': {'PPDA': 11.03, 'OPPDA': 11.36},
-        'CRY': {'PPDA': 15.12, 'OPPDA': 10.01},
-        'NFO': {'PPDA': 12.18, 'OPPDA': 8.90},
-        'COV': {'PPDA': 19.47, 'OPPDA': 8.99},
-        'SUN': {'PPDA': 10.77, 'OPPDA': 9.25},
+def _pitch_extract_num(obj, paths, default=None):
+    for path in paths:
+        cur = obj
+        ok = True
+        for key in path.split("."):
+            if isinstance(cur, dict) and key in cur and cur[key] is not None:
+                cur = cur[key]
+            else:
+                ok = False
+                break
+        if ok:
+            try:
+                return float(cur)
+            except (TypeError, ValueError):
+                pass
+    return default
+
+def _map_pitch_team_to_short(pitch_name, teams_df):
+    aliases = {
+        "manchester city": "MCI",
+        "man city": "MCI",
+        "manchester united": "MUN",
+        "man utd": "MUN",
+        "tottenham hotspur": "TOT",
+        "tottenham": "TOT",
+        "spurs": "TOT",
+        "nottingham forest": "NFO",
+        "nottm forest": "NFO",
+        "brighton & hove albion": "BHA",
+        "brighton and hove albion": "BHA",
+        "brighton": "BHA",
+        "afc bournemouth": "BOU",
+        "bournemouth": "BOU",
+        "newcastle united": "NEW",
+        "newcastle": "NEW",
+        "leeds united": "LEE",
+        "leeds": "LEE",
+        "ipswich town": "IPS",
+        "ipswich": "IPS",
+        "hull city": "HUL",
+        "hull": "HUL",
+        "coventry city": "COV",
+        "coventry": "COV",
+        "aston villa": "AVL",
+        "crystal palace": "CRY",
+        "arsenal": "ARS",
+        "brentford": "BRE",
+        "chelsea": "CHE",
+        "everton": "EVE",
+        "fulham": "FUL",
+        "liverpool": "LIV",
+        "sunderland": "SUN",
     }
+    clean = re.sub(r"[^a-z0-9 &]", "", norm_txt(pitch_name)).strip()
+    if clean in aliases:
+        return aliases[clean]
+    for _, r in teams_df.iterrows():
+        fpl_n = norm_txt(r["name"])
+        if fpl_n and (fpl_n in clean or clean in fpl_n):
+            return str(r["short_name"]).strip()
+    return None
+
+def pobierz_dane_pitch_api(teams_df):
+    wynik = {}
+    if not PITCH_API_KEY or "WKLEJ_SWOJ_KLUCZ" in PITCH_API_KEY:
+        print("Ostrzeżenie: Brak klucza PITCH_API_KEY — używam domyślnych wartości PPDA/OPPDA.")
+        return wynik
+
+    api_headers = {"X-API-KEY": PITCH_API_KEY}
+    base_url = "https://api.pitchapi.dev/v1"
+
+    cache = {}
+    if os.path.exists(PITCH_CACHE_FILE):
+        try:
+            with open(PITCH_CACHE_FILE, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+        except Exception:
+            cache = {}
+
+    try:
+        # 1. Znajdź ID Premier League w katalogu PitchAPI
+        r_lg = requests.get(f"{base_url}/leagues", headers=api_headers, timeout=15)
+        r_lg.raise_for_status()
+        lg_list = r_lg.json().get("data", [])
+        pl_id = None
+        for lg in lg_list:
+            name_l = str(lg.get("name", "")).lower()
+            country_l = str(lg.get("country", lg.get("region", ""))).lower()
+            if name_l == "premier league" and ("england" in country_l or "uk" in country_l or not country_l):
+                pl_id = lg.get("id")
+                break
+        if not pl_id:
+            for lg in lg_list:
+                if str(lg.get("name", "")).lower() == "premier league":
+                    pl_id = lg.get("id")
+                    break
+        if not pl_id:
+            print("Ostrzeżenie PitchAPI: nie znaleziono Premier League na liście rozgrywek.")
+            return wynik
+
+        # 2. Pobierz rozegrane mecze z bieżącego sezonu (od sierpnia 2026)
+        r_m = requests.get(
+            f"{base_url}/leagues/{pl_id}/matches",
+            params={"status": "played"},
+            headers=api_headers,
+            timeout=20
+        )
+        r_m.raise_for_status()
+        raw_m = r_m.json().get("data", [])
+        matches = raw_m if isinstance(raw_m, list) else raw_m.get("matches", [])
+
+        season_match_ids = []
+        for m in matches:
+            mid = m.get("id")
+            m_date = str(m.get("date", m.get("time_utc", "")))[:10]
+            season_str = str(m.get("season", ""))
+            if not mid:
+                continue
+            if ("2026/2027" in season_str or "2026-27" in season_str or "2026-2027" in season_str) or (m_date >= "2026-08-01"):
+                season_match_ids.append(mid)
+
+        to_fetch = [mid for mid in season_match_ids if mid not in cache]
+        if to_fetch:
+            print(f"   PitchAPI: pobieranie statystyk zaawansowanych dla {len(to_fetch)} nowych meczów...")
+
+            def _fetch_one(mid):
+                r_adv = requests.get(f"{base_url}/matches/{mid}/advanced", headers=api_headers, timeout=15)
+                r_adv.raise_for_status()
+                teams_arr = r_adv.json().get("data", {}).get("teams", [])
+                if len(teams_arr) != 2:
+                    return mid, None
+                parsed = []
+                for t_obj in teams_arr:
+                    t_name = t_obj.get("team", {}).get("name", "")
+                    sh = _map_pitch_team_to_short(t_name, teams_df)
+                    ppda = _pitch_extract_num(t_obj, ["defending.ppda", "stats.defending.ppda", "ppda"])
+                    npxg = _pitch_extract_num(
+                        t_obj,
+                        ["shooting.npxg", "expected_goals.npxg", "stats.expected_goals.npxg", "npxg", "shooting.xg", "xg"],
+                        default=0.0
+                    )
+                    parsed.append({"short": sh, "ppda": ppda, "npxg": npxg})
+                if not parsed[0]["short"] or not parsed[1]["short"]:
+                    return mid, None
+                return mid, parsed
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futures = [pool.submit(_fetch_one, mid) for mid in to_fetch]
+                for fut in as_completed(futures):
+                    try:
+                        mid_res, entry = fut.result()
+                        if entry:
+                            cache[mid_res] = entry
+                    except Exception:
+                        pass
+
+            try:
+                with open(PITCH_CACHE_FILE, "w", encoding="utf-8") as f:
+                    json.dump(cache, f, ensure_ascii=False)
+            except Exception:
+                pass
+
+        # 3. Agregacja PPDA, OPPDA (czyli PPDA rywala) oraz NPxGA (czyli NPxG rywala)
+        agg = {}
+        for mid in season_match_ids:
+            pair = cache.get(mid)
+            if not pair or len(pair) != 2:
+                continue
+            for idx_side in (0, 1):
+                me = pair[idx_side]
+                opp = pair[1 - idx_side]
+                sh = me["short"]
+                if not sh:
+                    continue
+                rec = agg.setdefault(sh, {"m": 0, "ppda_sum": 0.0, "ppda_cnt": 0, "oppda_sum": 0.0, "oppda_cnt": 0, "npxga_sum": 0.0})
+                rec["m"] += 1
+                if me["ppda"] is not None:
+                    rec["ppda_sum"] += me["ppda"]
+                    rec["ppda_cnt"] += 1
+                if opp["ppda"] is not None:
+                    rec["oppda_sum"] += opp["ppda"]
+                    rec["oppda_cnt"] += 1
+                if opp["npxg"] is not None:
+                    rec["npxga_sum"] += opp["npxg"]
+
+        for sh, rec in agg.items():
+            wynik[sh] = {
+                "matches": rec["m"],
+                "PPDA": round(rec["ppda_sum"] / rec["ppda_cnt"], 2) if rec["ppda_cnt"] > 0 else 11.0,
+                "OPPDA": round(rec["oppda_sum"] / rec["oppda_cnt"], 2) if rec["oppda_cnt"] > 0 else 11.0,
+                "NPxGA": round(rec["npxga_sum"], 2),
+            }
+        print(f"PitchAPI: załadowano żywe PPDA/OPPDA/NPxGA dla {len(wynik)} klubów ({len(season_match_ids)} meczów sezonu).")
+    except Exception as e:
+        print(f"Ostrzeżenie PitchAPI ({e}) — używam wartości awaryjnych.")
+
+    return wynik
 
 def pobierz_strzelone_karne_fotmob(df_catalog, headers):
     pen_scored_map = {}
@@ -266,7 +444,6 @@ pen_att_total_col = df_p['id'].map(
 
 df_p['NPxG'] = np.maximum(0.0, df_p['xG'] - pen_att_total_col * 0.78)
 
-### Sprawdzenie po zmianie
 df_p['xA'] = safe_num_col(elements_df, 'expected_assists', 0.0)
 df_p['xGChain'] = (
     safe_num_col(elements_df, 'expected_goal_involvements', 0.0)
@@ -355,7 +532,7 @@ def resolve_official_name(name):
 # ==============================================================================
 print("3/5 Przeliczanie Tabeli Premier League, Median i wskaźników FDR...")
 
-ppda_baza = pobierz_ppda_oppda()
+ppda_baza = pobierz_dane_pitch_api(teams_df)
 is_fin = (fixtures_df['finished'] == True)
 if 'finished_provisional' in fixtures_df.columns:
     is_fin = is_fin | (fixtures_df['finished_provisional'] == True)
@@ -396,14 +573,15 @@ for _, t_row in teams_df.iterrows():
     xg_tot = float(xg_by_team.get(tid, 0.0)) if m_cnt > 0 else 0.0
     npxg_tot = float(npxg_by_team.get(tid, 0.0)) if m_cnt > 0 else 0.0
     xga_tot = float(team_id_to_xga90.get(tid, 1.4)) * m_cnt if m_cnt > 0 else 0.0
-    npxga_tot = xga_tot
 
-    if skrot in ppda_baza:
+    if skrot in ppda_baza and ppda_baza[skrot].get('matches', 0) > 0:
         ppda_val = float(ppda_baza[skrot]['PPDA'])
         oppda_val = float(ppda_baza[skrot]['OPPDA'])
+        npxga_tot = float(ppda_baza[skrot]['NPxGA']) if m_cnt > 0 else 0.0
         matched_ppda += 1
     else:
         ppda_val, oppda_val = 11.0, 11.0
+        npxga_tot = xga_tot
 
     clubs_rows.append({
         'team': tname, 'Skrót': skrot, 'matches': m_cnt,
@@ -2058,8 +2236,8 @@ const TIPS = {{
   PL_XG: {{ title: 'xG (Expected Goals)', body: 'Oczekiwane bramki zdobyte. Suma jakości wszystkich oddanych strzałów drużyny.' }},
   PL_NPXG: {{ title: 'NPxG (Non-Penalty xG)', body: 'Oczekiwane bramki drużyny bez rzutów karnych (odjęto <code>0.78 ×</code> wykonane karne na bazie danych meczowych FPL API).' }},
   PL_XGA: {{ title: 'xGA (Expected Goals Against)', body: 'Oczekiwane bramki stracone — im niższa wartość, tym szczelniejsza defensywa.' }},
-  PL_NPXGA: {{ title: 'NPxGA (Non-Penalty xGA)', body: 'Oczekiwane bramki stracone bez rzutów karnych.<span class="tip-muted">Tymczasowo równe xGA podczas przerwy Understatu.</span>' }},
-  PL_PPDA: {{ title: 'PPDA (Intensywność pressingu)', body: 'Liczba podań, na jakie zespół pozwala rywalowi na jego połowie, zanim spróbuje odebrać piłkę. <b>Im niższa wartość, tym agresywniejszy pressing.</b><span class="tip-muted">Tymczasowo zamrożone po GW8 do powrotu Understatu.</span>' }},
+  PL_NPXGA: {{ title: 'NPxGA (Non-Penalty xGA)', body: 'Oczekiwane bramki stracone bez rzutów karnych (wyliczone z PitchAPI na podstawie NPxG rywali).' }},
+  PL_PPDA: {{ title: 'PPDA (Intensywność pressingu)', body: 'Liczba podań, na jakie zespół pozwala rywalowi na jego połowie, zanim spróbuje odebrać piłkę. <b>Im niższa wartość, tym agresywniejszy pressing.</b><span class="tip-muted">Aktualizowane na żywo z PitchAPI.</span>' }},
   PL_OPPDA: {{ title: 'OPPDA (Odporność na pressing)', body: 'Średnia liczba podań, jaką drużyna wymienia na własnej połowie przed atakiem rywala. <b>Im wyższa wartość</b>, tym łatwiej zespół rozgrywa piłkę.' }},
   PL_TAKT: {{ title: 'Taktyczne xGC90', body: 'Skorygowane zagrożenie defensywne na mecz (<b>xGA / mecze × mnożnik stylu</b>):<br>• ostry pressing (&lt;11) + szczelna obrona (&lt;1.2) → <b>×0.85</b><br>• ostry pressing (&lt;11) + dziurawa obrona (≥1.2) → <b>×1.20</b><br>• głęboki blok (&gt;14) + szczelna obrona (&lt;1.2) → <b>×0.90</b><br>• głęboki blok (&gt;14) + słaba obrona (≥1.2) → <b>×1.05</b>.' }},
   PL_XGD: {{ title: 'xGD (Różnica xG na mecz)', body: 'Średnia różnica oczekiwanych bramek na mecz: <b>(NPxG − NPxGA) / mecze</b>. Pokazuje realną siłę netto drużyny.' }},
