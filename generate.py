@@ -11,7 +11,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 PITCH_API_KEY = os.getenv("PITCH_API_KEY", "pk_live_6Vy-DgBM2e7dHVqkAxFduFaZQaZRU4C6uPvbGhtpm88")
-PITCH_CACHE_FILE = "pitchapi_cache_v4.json"
+PITCH_CACHE_FILE = "pitchapi_cache_v6.json"
 
 # ==============================================================================
 # MODUŁ PPDA / OPPDA / NPxG / NPxGA — Żywe dane z PitchAPI (z lokalnym cache)
@@ -81,7 +81,7 @@ def _map_pitch_team_to_short(pitch_name, teams_df):
     return None
 
 def _parse_pitch_team_stats(stats_json):
-    """Wyciąga xG i NPxG dla gospodarzy [0] i gości [1] z /v1/matches/{id}/stats."""
+    """Wyciąga xG i NPxG dla gospodarzy [0] i gości [1] z /v1/matches/{id}/stats (obsługuje data.periods)."""
     res = [{"xg": None, "npxg": None}, {"xg": None, "npxg": None}]
     unwrapped = _unwrap_json(stats_json)
 
@@ -95,15 +95,34 @@ def _parse_pitch_team_stats(stats_json):
         if res[0]["npxg"] is not None or res[0]["xg"] is not None:
             return res
 
-    # Wariant 2: lista grup statystyk [{title/stats: [{key, stats: [v0, v1]}]}]
-    groups = unwrapped if isinstance(unwrapped, list) else (unwrapped.get("groups", unwrapped.get("stats", [])) if isinstance(unwrapped, dict) else [])
+    # Wariant 2: data.periods[] -> groups[] -> items[] (wybieramy cały mecz: ALL / full / ostatni lub pierwszy okres)
+    groups = []
+    if isinstance(unwrapped, dict) and isinstance(unwrapped.get("periods"), list):
+        periods = unwrapped["periods"]
+        chosen_p = None
+        for p in periods:
+            if not isinstance(p, dict):
+                continue
+            pname = str(p.get("period", p.get("name", p.get("title", "")))).lower()
+            if any(tag in pname for tag in ("all", "full", "total", "match", "90")):
+                chosen_p = p
+                break
+        if chosen_p is None and periods:
+            chosen_p = periods[0]
+        if isinstance(chosen_p, dict):
+            groups = chosen_p.get("groups", chosen_p.get("stats", []))
+    elif isinstance(unwrapped, list):
+        groups = unwrapped
+    elif isinstance(unwrapped, dict):
+        groups = unwrapped.get("groups", unwrapped.get("stats", []))
+
     if not isinstance(groups, list):
         return res
 
     for grp in groups:
         if not isinstance(grp, dict):
             continue
-        items = grp.get("stats", grp.get("items", [grp]))
+        items = grp.get("items", grp.get("stats", [grp]))
         if not isinstance(items, list):
             continue
         for it in items:
@@ -127,6 +146,21 @@ def _parse_pitch_team_stats(stats_json):
             elif k in ("xg", "expected_goals"):
                 res[0]["xg"], res[1]["xg"] = f0, f1
     return res
+
+def _extract_shots_from_pitch_json(sh_json):
+    """Rozpakowuje strzały zarówno z data.periods[].shots, jak i z data.shots."""
+    sh_raw = _unwrap_json(sh_json)
+    out = []
+    if isinstance(sh_raw, dict):
+        if isinstance(sh_raw.get("periods"), list):
+            for p in sh_raw["periods"]:
+                if isinstance(p, dict) and isinstance(p.get("shots"), list):
+                    out.extend(p["shots"])
+        if not out and isinstance(sh_raw.get("shots"), list):
+            out.extend(sh_raw["shots"])
+    elif isinstance(sh_raw, list):
+        out.extend(sh_raw)
+    return [s for s in out if isinstance(s, dict)]
 
 def pobierz_dane_pitch_api(teams_df, df_catalog):
     klub_wynik = {}
@@ -206,7 +240,6 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                     raw_m2 = _unwrap_json(r_m2.json())
                     cand_matches = raw_m2 if isinstance(raw_m2, list) else (raw_m2.get("matches", raw_m2.get("fixtures", [])) if isinstance(raw_m2, dict) else [])
 
-            # Sprawdź czy mecze tej ligi zawierają prawdziwe kluby angielskiej Premier League
             epl_hits = 0
             for m_chk in cand_matches[:15]:
                 if not isinstance(m_chk, dict):
@@ -225,11 +258,8 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                 break
 
         if not pl_id:
-            found_info = [f"{x.get('id')}:{x.get('name')}" for x in cand_leagues]
-            print(f"BŁĄD PitchAPI: żadna z lig ({found_info}) nie zawiera klubów angielskiej Premier League.")
+            print("BŁĄD PitchAPI: nie znaleziono angielskiej Premier League.")
             return klub_wynik, player_npxg_map, player_pen_att_map
-
-        print(f"   PitchAPI: potwierdzono angielską Premier League (id={pl_id}, sezon={target_season})...")
 
         played_matches = []
         for m in matches:
@@ -254,13 +284,11 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
             if is_played:
                 played_matches.append(m)
 
-        print(f"   PitchAPI: wszystkich meczów z endpointu={len(matches)}, rozegranych w sezonie={len(played_matches)}.")
-        if matches and not played_matches:
-            print(f"   PitchAPI DEBUG (przykładowy mecz[0]): {json.dumps(matches[0], ensure_ascii=False)[:350]}")
+        print(f"   PitchAPI: Premier League ({pl_id}, {target_season}) -> rozegranych meczów: {len(played_matches)}.")
 
         to_fetch = [m for m in played_matches if str(m["id"]) not in cache]
         if to_fetch:
-            print(f"   PitchAPI: pobieranie danych meczowych dla {len(to_fetch)} nowych spotkań...")
+            print(f"   PitchAPI: pobieranie statystyk dla {len(to_fetch)} nowych meczów...")
 
             def _fetch_match_bundle(m_obj):
                 mid = str(m_obj["id"])
@@ -276,11 +304,10 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
 
                 # A) Advanced -> PPDA
                 ppda_h, ppda_a = None, None
-                adv_raw_sample = None
+                npxg_h, npxg_a = None, None
                 r_adv = requests.get(f"{base_url}/matches/{mid}/advanced", headers=api_headers, timeout=15)
                 if r_adv.status_code == 200:
                     adv_json = r_adv.json()
-                    adv_raw_sample = json.dumps(adv_json, ensure_ascii=False)[:300]
                     t0, t1 = _extract_two_sides(adv_json)
                     if isinstance(t0, dict) and isinstance(t1, dict):
                         if not sh_h:
@@ -289,27 +316,31 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                             sh_a = _map_pitch_team_to_short(t1.get("team", {}).get("name", t1.get("name", "")), teams_df)
                         ppda_h = _deep_find_num(t0, {"ppda"})
                         ppda_a = _deep_find_num(t1, {"ppda"})
+                        npxg_h = _deep_find_num(t0, {"npxg", "non_penalty_xg"})
+                        npxg_a = _deep_find_num(t1, {"npxg", "non_penalty_xg"})
 
-                # B) Stats -> NPxG / xG drużyny
-                npxg_h, npxg_a = None, None
-                r_st = requests.get(f"{base_url}/matches/{mid}/stats", headers=api_headers, timeout=15)
-                if r_st.status_code == 200:
-                    st_parsed = _parse_pitch_team_stats(r_st.json())
-                    npxg_h = st_parsed[0]["npxg"]
-                    npxg_a = st_parsed[1]["npxg"]
+                # B) Stats -> NPxG drużyny (data.periods[].groups[].items[])
+                if npxg_h is None or npxg_a is None:
+                    r_st = requests.get(f"{base_url}/matches/{mid}/stats", headers=api_headers, timeout=15)
+                    if r_st.status_code == 200:
+                        st_parsed = _parse_pitch_team_stats(r_st.json())
+                        if st_parsed[0]["npxg"] is not None:
+                            npxg_h = st_parsed[0]["npxg"]
+                        if st_parsed[1]["npxg"] is not None:
+                            npxg_a = st_parsed[1]["npxg"]
 
-                # C) Shots -> NPxG i rzuty karne per zawodnik (+ zapasowe NPxG drużyny)
+                # C) Shots -> data.periods[].shots (NPxG i rzuty karne per zawodnik + suma NPxG drużyny)
                 shots_list = []
                 sum_npxg_shots = [0.0, 0.0]
+                shot_sample = None
                 r_sh = requests.get(f"{base_url}/matches/{mid}/shots", headers=api_headers, timeout=15)
                 if r_sh.status_code == 200:
-                    sh_raw = _unwrap_json(r_sh.json())
-                    sh_arr = sh_raw if isinstance(sh_raw, list) else (sh_raw.get("shots", []) if isinstance(sh_raw, dict) else [])
+                    sh_arr = _extract_shots_from_pitch_json(r_sh.json())
+                    if sh_arr:
+                        shot_sample = json.dumps(sh_arr[0], ensure_ascii=False)[:240]
                     for s in sh_arr:
-                        if not isinstance(s, dict):
-                            continue
                         xg_s = float(s.get("expected_goals", s.get("xg", 0.0)) or 0.0)
-                        sit = str(s.get("situation", s.get("shot_type", s.get("type", "")))).lower()
+                        sit = str(s.get("situation", s.get("shot_type", s.get("type", s.get("sub_type", ""))))).lower()
                         is_pen_s = bool(s.get("is_penalty", False)) or ("penalt" in sit)
                         is_og = bool(s.get("is_own_goal", False)) or ("own_goal" in sit)
                         if is_og:
@@ -350,31 +381,29 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                     npxg_a = round(sum_npxg_shots[1], 4)
 
                 if not sh_h or not sh_a:
-                    return mid, None, adv_raw_sample
+                    return mid, None, shot_sample
 
                 return mid, {
                     "teams": [
-                        {"short": sh_h, "ppda": ppda_h, "npxg": npxg_h or 0.0},
-                        {"short": sh_a, "ppda": ppda_a, "npxg": npxg_a or 0.0},
+                        {"short": sh_h, "ppda": ppda_h, "npxg": npxg_h if npxg_h is not None else 0.0},
+                        {"short": sh_a, "ppda": ppda_a, "npxg": npxg_a if npxg_a is not None else 0.0},
                     ],
                     "shots": shots_list
-                }, adv_raw_sample
+                }, shot_sample
 
             sample_logged = False
             with ThreadPoolExecutor(max_workers=6) as pool:
                 futures = [pool.submit(_fetch_match_bundle, m) for m in to_fetch]
                 for fut in as_completed(futures):
                     try:
-                        mid_res, entry, adv_sample = fut.result()
+                        mid_res, entry, sh_samp = fut.result()
                         if entry:
                             cache[mid_res] = entry
-                        elif not sample_logged and adv_sample:
-                            print(f"   PitchAPI DEBUG (/advanced przykładowy): {adv_sample}")
+                        if not sample_logged and sh_samp:
+                            print(f"   PitchAPI SHOT SAMPLE: {sh_samp}")
                             sample_logged = True
-                    except Exception as ex_f:
-                        if not sample_logged:
-                            print(f"   PitchAPI DEBUG (wyjątek meczu): {ex_f}")
-                            sample_logged = True
+                    except Exception:
+                        pass
 
             try:
                 with open(PITCH_CACHE_FILE, "w", encoding="utf-8") as f:
@@ -441,8 +470,9 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                 player_npxg_map[eid] = player_npxg_map.get(eid, 0.0) + vals["npxg"]
                 player_pen_att_map[eid] = player_pen_att_map.get(eid, 0) + vals["pen_att"]
 
-        if "ARS" in klub_wynik:
-            print(f"   PitchAPI SAMPLE (ARS): {klub_wynik['ARS']}")
+        for check_sh in ("ARS", "MCI", "SUN"):
+            if check_sh in klub_wynik:
+                print(f"   PitchAPI CHECK ({check_sh}): {klub_wynik[check_sh]}")
         print(f"PitchAPI: załadowano PPDA/OPPDA/NPxG/NPxGA dla {len(klub_wynik)} klubów oraz NPxG dla {len(player_npxg_map)} piłkarzy.")
     except Exception as e:
         print(f"Ostrzeżenie PitchAPI ({type(e).__name__}: {e}) — używam wartości awaryjnych.")
@@ -616,13 +646,13 @@ fpl_pen_missed = dict(zip(df_p['id'], safe_num_col(elements_df, 'penalties_misse
 def _calc_player_npxg(row):
     eid = int(row['id'])
     xg_fpl = float(row['xG'])
-    if eid in pitch_player_npxg:
-        # Odejmujemy rzuty karne wykryte w PitchAPI od oficjalnego xG FPL (spójna skala modelu)
-        pen_cnt = max(pitch_player_pen_att.get(eid, 0), fpl_pen_missed.get(eid, 0))
-        if pen_cnt > 0:
-            return max(0.0, xg_fpl - pen_cnt * 0.78)
+    # Liczba karnych z PitchAPI (strzelone + niestrzelone), z zabezpieczeniem przez penalties_missed z FPL API
+    pen_cnt = max(pitch_player_pen_att.get(eid, 0), fpl_pen_missed.get(eid, 0))
+    if pen_cnt > 0:
+        return round(max(0.0, xg_fpl - pen_cnt * 0.78), 2)
+    if eid in pitch_player_npxg and pitch_player_npxg[eid] > 0:
         return min(xg_fpl, round(pitch_player_npxg[eid], 2))
-    return max(0.0, xg_fpl - fpl_pen_missed.get(eid, 0) * 0.78)
+    return round(xg_fpl, 2)
 
 df_p['NPxG'] = df_p.apply(_calc_player_npxg, axis=1)
 
@@ -753,18 +783,19 @@ for _, t_row in teams_df.iterrows():
 
     xg_tot = float(xg_by_team.get(tid, 0.0)) if m_cnt > 0 else 0.0
     xga_tot = float(team_id_to_xga90.get(tid, 1.4)) * m_cnt if m_cnt > 0 else 0.0
+    npxg_fpl = float(npxg_by_team.get(tid, 0.0)) if m_cnt > 0 else 0.0
 
     if skrot in ppda_baza and ppda_baza[skrot].get('matches', 0) > 0:
         ppda_val = float(ppda_baza[skrot]['PPDA'])
         oppda_val = float(ppda_baza[skrot]['OPPDA'])
         npxg_pitch = float(ppda_baza[skrot].get('NPxG', 0.0))
         npxga_pitch = float(ppda_baza[skrot].get('NPxGA', 0.0))
-        npxg_tot = npxg_pitch if npxg_pitch > 0 else float(npxg_by_team.get(tid, 0.0))
+        npxg_tot = npxg_pitch if npxg_pitch > 0 else npxg_fpl
         npxga_tot = npxga_pitch if npxga_pitch > 0 else xga_tot
         matched_ppda += 1
     else:
         ppda_val, oppda_val = 11.0, 11.0
-        npxg_tot = float(npxg_by_team.get(tid, 0.0)) if m_cnt > 0 else 0.0
+        npxg_tot = npxg_fpl
         npxga_tot = xga_tot
 
     clubs_rows.append({
