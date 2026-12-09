@@ -11,7 +11,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 PITCH_API_KEY = os.getenv("PITCH_API_KEY", "pk_live_6Vy-DgBM2e7dHVqkAxFduFaZQaZRU4C6uPvbGhtpm88")
-PITCH_CACHE_FILE = "pitchapi_cache_v8.json"
+PITCH_CACHE_FILE = "pitchapi_cache_v9.json"
 
 # ==============================================================================
 # MODUŁ PPDA / OPPDA / NPxG / NPxGA — Żywe dane z PitchAPI (z lokalnym cache)
@@ -59,8 +59,8 @@ def _map_pitch_team_to_short(pitch_name, teams_df):
         "manchester city": "MCI", "man city": "MCI",
         "manchester united": "MUN", "man utd": "MUN",
         "tottenham hotspur": "TOT", "tottenham": "TOT", "spurs": "TOT",
-        "nottingham forest": "NFO", "nottm forest": "NFO",
-        "brighton & hove albion": "BHA", "brighton and hove albion": "BHA", "brighton": "BHA",
+        "nottingham forest": "NFO", "nottm forest": "NFO", "nott m forest": "NFO",
+        "brighton hove albion": "BHA", "brighton and hove albion": "BHA", "brighton": "BHA",
         "afc bournemouth": "BOU", "bournemouth": "BOU",
         "newcastle united": "NEW", "newcastle": "NEW",
         "leeds united": "LEE", "leeds": "LEE",
@@ -71,7 +71,7 @@ def _map_pitch_team_to_short(pitch_name, teams_df):
         "arsenal": "ARS", "brentford": "BRE", "chelsea": "CHE",
         "everton": "EVE", "fulham": "FUL", "liverpool": "LIV", "sunderland": "SUN",
     }
-    clean = re.sub(r"[^a-z0-9 &]", "", norm_txt(pitch_name)).strip()
+    clean = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", norm_txt(pitch_name))).strip()
     if clean in aliases:
         return aliases[clean]
     for _, r in teams_df.iterrows():
@@ -303,15 +303,16 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
             def _get_with_retry(url):
                 for attempt in range(4):
                     try:
+                        _time.sleep(0.12)
                         resp = requests.get(url, headers=api_headers, timeout=18)
                         if resp.status_code == 200:
                             return resp
                         if resp.status_code in (429, 500, 502, 503, 504):
-                            _time.sleep(0.8 * (attempt + 1))
+                            _time.sleep(1.0 * (attempt + 1))
                             continue
                         return resp
                     except Exception:
-                        _time.sleep(0.6 * (attempt + 1))
+                        _time.sleep(0.8 * (attempt + 1))
                 return None
 
             def _fetch_match_bundle(m_obj):
@@ -337,9 +338,11 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                     t0, t1 = _extract_two_sides(adv_json)
                     if isinstance(t0, dict) and isinstance(t1, dict):
                         if not sh_h:
-                            sh_h = _map_pitch_team_to_short(t0.get("team", {}).get("name", t0.get("name", "")), teams_df)
+                            h_name = t0.get("team", {}).get("name", t0.get("name", h_name))
+                            sh_h = _map_pitch_team_to_short(h_name, teams_df)
                         if not sh_a:
-                            sh_a = _map_pitch_team_to_short(t1.get("team", {}).get("name", t1.get("name", "")), teams_df)
+                            a_name = t1.get("team", {}).get("name", t1.get("name", a_name))
+                            sh_a = _map_pitch_team_to_short(a_name, teams_df)
                         ppda_h = _deep_find_num(t0, {"ppda"})
                         ppda_a = _deep_find_num(t1, {"ppda"})
 
@@ -352,7 +355,7 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                     xg_st_h, npxg_st_h = st_parsed[0]["xg"], st_parsed[0]["npxg"]
                     xg_st_a, npxg_st_a = st_parsed[1]["xg"], st_parsed[1]["npxg"]
 
-                # C) Shots -> strzały i karne z obu połów
+                # C) Shots -> wyłącznie prawdziwe rzuty karne (nigdy 'penalty_area' / 'penalty_box')
                 shots_list = []
                 pen_cnt_shots = [0, 0]
                 sum_npxg_shots = [0.0, 0.0]
@@ -361,9 +364,10 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                     sh_arr = _extract_shots_from_pitch_json(r_sh.json())
                     for s in sh_arr:
                         xg_s = float(s.get("expected_goals", s.get("xg", 0.0)) or 0.0)
-                        sit = str(s.get("situation", s.get("shot_type", s.get("type", s.get("sub_type", ""))))).lower()
-                        is_pen_s = bool(s.get("is_penalty", False)) or ("penalt" in sit)
-                        is_og = bool(s.get("is_own_goal", False)) or ("own_goal" in sit)
+                        sit_raw = str(s.get("situation", s.get("shot_type", s.get("type", s.get("sub_type", ""))))).lower().strip()
+                        sit_tok = re.sub(r"[^a-z_]", "", sit_raw)
+                        is_pen_s = bool(s.get("is_penalty", False)) or (sit_tok in ("penalty", "penalty_kick", "pen", "pk"))
+                        is_og = bool(s.get("is_own_goal", False)) or (sit_tok in ("own_goal", "owngoal"))
                         if is_og:
                             continue
 
@@ -399,29 +403,52 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                                 "pen_att": 1 if is_pen_s else 0
                             })
 
-                # Weryfikacja liczby karnych z różnicy (xG - NPxG) w /stats (1 karny ~ 0.76–0.79 xG)
+                # Główna detekcja karnych z różnicy (xG - NPxG) w /stats (1 karny ~ 0.76-0.79 xG)
                 pen_h = pen_cnt_shots[0]
                 pen_a = pen_cnt_shots[1]
-                if pen_h == 0 and xg_st_h is not None and npxg_st_h is not None and (xg_st_h - npxg_st_h) > 0.55:
-                    pen_h = max(1, int(round((xg_st_h - npxg_st_h) / 0.77)))
-                if pen_a == 0 and xg_st_a is not None and npxg_st_a is not None and (xg_st_a - npxg_st_a) > 0.55:
-                    pen_a = max(1, int(round((xg_st_a - npxg_st_a) / 0.77)))
+                if xg_st_h is not None and npxg_st_h is not None:
+                    diff_h = xg_st_h - npxg_st_h
+                    pen_h = int(round(diff_h / 0.77)) if diff_h > 0.55 else 0
+                if xg_st_a is not None and npxg_st_a is not None:
+                    diff_a = xg_st_a - npxg_st_a
+                    pen_a = int(round(diff_a / 0.77)) if diff_a > 0.55 else 0
 
                 npxg_final_h = npxg_st_h if npxg_st_h is not None else round(sum_npxg_shots[0], 4)
                 npxg_final_a = npxg_st_a if npxg_st_a is not None else round(sum_npxg_shots[1], 4)
 
-                if not sh_h or not sh_a:
-                    return mid, None
+                unmapped = []
+                if not sh_h:
+                    unmapped.append(h_name)
+                if not sh_a:
+                    unmapped.append(a_name)
+
+                if not sh_h and not sh_a:
+                    return mid, None, unmapped
 
                 return mid, {
                     "teams": [
-                        {"short": sh_h, "ppda": ppda_h, "npxg": npxg_final_h, "pen_taken": pen_h},
-                        {"short": sh_a, "ppda": ppda_a, "npxg": npxg_final_a, "pen_taken": pen_a},
+                        {"short": sh_h or "UNK", "ppda": ppda_h, "npxg": npxg_final_h, "pen_taken": pen_h},
+                        {"short": sh_a or "UNK", "ppda": ppda_a, "npxg": npxg_final_a, "pen_taken": pen_a},
                     ],
                     "shots": shots_list
-                }
+                }, unmapped
 
+            unmapped_set = set()
             with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(_fetch_match_bundle, m) for m in to_fetch]
+                for fut in as_completed(futures):
+                    try:
+                        mid_res, entry, unm = fut.result()
+                        if entry:
+                            cache[mid_res] = entry
+                        for u in unm:
+                            if u:
+                                unmapped_set.add(u)
+                    except Exception:
+                        pass
+
+            if unmapped_set:
+                print(f"   PitchAPI UNMAPPED TEAMS: {sorted(unmapped_set)}")
                 futures = [pool.submit(_fetch_match_bundle, m) for m in to_fetch]
                 for fut in as_completed(futures):
                     try:
