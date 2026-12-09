@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-PITCH_API_KEY = os.getenv("PITCH_API_KEY", "pk_live_6Vy-DgBM2e7dHVqkAxFduFaZQaZRU4C6uPvbGhtpm88")
+PITCH_API_KEY = os.getenv("PITCH_API_KEY", "")
 PITCH_CACHE_FILE = "pitchapi_cache_v10.json"
 
 # ==============================================================================
@@ -79,82 +79,6 @@ def _map_pitch_team_to_short(pitch_name, teams_df):
         if fpl_n and (fpl_n in clean or clean in fpl_n):
             return str(r["short_name"]).strip()
     return None
-
-def _parse_pitch_team_stats(stats_json):
-    """Wyciąga xG i NPxG dla gospodarzy [0] i gości [1] z /v1/matches/{id}/stats (sumuje 1H + 2H)."""
-    res = [{"xg": None, "npxg": None}, {"xg": None, "npxg": None}]
-    unwrapped = _unwrap_json(stats_json)
-
-    # Wariant 1: obiekt {home: {...}, away: {...}} lub {teams: [{...}, {...}]}
-    s0, s1 = _extract_two_sides(unwrapped)
-    if isinstance(s0, dict) and isinstance(s1, dict):
-        res[0]["npxg"] = _deep_find_num(s0, {"npxg", "non_penalty_xg", "nonpenaltyxg"})
-        res[1]["npxg"] = _deep_find_num(s1, {"npxg", "non_penalty_xg", "nonpenaltyxg"})
-        res[0]["xg"] = _deep_find_num(s0, {"xg", "expected_goals"})
-        res[1]["xg"] = _deep_find_num(s1, {"xg", "expected_goals"})
-        if res[0]["npxg"] is not None or res[0]["xg"] is not None:
-            return res
-
-    # Wariant 2: data.periods[] -> albo okres ALL/TOTAL, albo suma wszystkich połów (1H + 2H)
-    periods_to_sum = []
-    if isinstance(unwrapped, dict) and isinstance(unwrapped.get("periods"), list):
-        periods = [p for p in unwrapped["periods"] if isinstance(p, dict)]
-        total_p = None
-        for p in periods:
-            pname = str(p.get("period", p.get("name", p.get("title", "")))).lower()
-            if any(tag in pname for tag in ("all", "full", "total", "match", "90")):
-                total_p = p
-                break
-        periods_to_sum = [total_p] if total_p is not None else periods
-    elif isinstance(unwrapped, list):
-        periods_to_sum = [{"groups": unwrapped}]
-    elif isinstance(unwrapped, dict):
-        periods_to_sum = [{"groups": unwrapped.get("groups", unwrapped.get("stats", []))}]
-
-    xg_acc = [0.0, 0.0]
-    npxg_acc = [0.0, 0.0]
-    has_xg, has_npxg = False, False
-
-    for p_obj in periods_to_sum:
-        groups = p_obj.get("groups", p_obj.get("stats", []))
-        if not isinstance(groups, list):
-            continue
-        for grp in groups:
-            if not isinstance(grp, dict):
-                continue
-            items = grp.get("items", grp.get("stats", [grp]))
-            if not isinstance(items, list):
-                continue
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                k = str(it.get("key", it.get("title", it.get("name", "")))).lower().strip()
-                vals = it.get("stats", it.get("values", None))
-                if isinstance(vals, list) and len(vals) >= 2:
-                    v0, v1 = vals[0], vals[1]
-                else:
-                    v0 = it.get("home", it.get("home_value", None))
-                    v1 = it.get("away", it.get("away_value", None))
-                try:
-                    f0 = float(str(v0).split()[0]) if v0 is not None else None
-                    f1 = float(str(v1).split()[0]) if v1 is not None else None
-                except (TypeError, ValueError):
-                    f0, f1 = None, None
-
-                if k in ("npxg", "non_penalty_xg", "non-penalty xg", "expected_goals_non_penalty") and f0 is not None and f1 is not None:
-                    npxg_acc[0] += f0
-                    npxg_acc[1] += f1
-                    has_npxg = True
-                elif k in ("xg", "expected_goals") and f0 is not None and f1 is not None:
-                    xg_acc[0] += f0
-                    xg_acc[1] += f1
-                    has_xg = True
-
-    if has_xg:
-        res[0]["xg"], res[1]["xg"] = round(xg_acc[0], 4), round(xg_acc[1], 4)
-    if has_npxg:
-        res[0]["npxg"], res[1]["npxg"] = round(npxg_acc[0], 4), round(npxg_acc[1], 4)
-    return res
 
 def _extract_shots_from_pitch_json(sh_json):
     """Rozpakowuje strzały z data.periods[].shots oraz data.shots."""
@@ -344,12 +268,20 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                 adv_json = r_adv.json()
                 t0, t1 = _extract_two_sides(adv_json)
                 if isinstance(t0, dict) and isinstance(t1, dict):
+                    id0 = t0.get("team_id") or (t0.get("team", {}).get("id") if isinstance(t0.get("team"), dict) else None)
+                    id1 = t1.get("team_id") or (t1.get("team", {}).get("id") if isinstance(t1.get("team"), dict) else None)
+                    n0 = t0.get("team", {}).get("name", t0.get("name", "")) if isinstance(t0.get("team"), dict) else t0.get("name", "")
+                    n1 = t1.get("team", {}).get("name", t1.get("name", "")) if isinstance(t1.get("team"), dict) else t1.get("name", "")
+                    s0 = _map_pitch_team_to_short(n0, teams_df) if n0 else None
+                    s1 = _map_pitch_team_to_short(n1, teams_df) if n1 else None
+                    if (h_id_pitch is not None and id1 == h_id_pitch and id0 == a_id_pitch) or (sh_h and sh_a and s1 == sh_h and s0 == sh_a):
+                        t0, t1 = t1, t0
+                        n0, n1 = n1, n0
+                        s0, s1 = s1, s0
                     if not sh_h:
-                        h_name = t0.get("team", {}).get("name", t0.get("name", h_name))
-                        sh_h = _map_pitch_team_to_short(h_name, teams_df)
+                        sh_h = s0 or _map_pitch_team_to_short(h_name, teams_df)
                     if not sh_a:
-                        a_name = t1.get("team", {}).get("name", t1.get("name", a_name))
-                        sh_a = _map_pitch_team_to_short(a_name, teams_df)
+                        sh_a = s1 or _map_pitch_team_to_short(a_name, teams_df)
                     ppda_h = _deep_find_num(t0, {"ppda"})
                     ppda_a = _deep_find_num(t1, {"ppda"})
 
@@ -824,8 +756,10 @@ for _, t_row in teams_df.iterrows():
         oppda_val = float(ppda_baza[skrot]['OPPDA'])
         pen_taken_cnt = max(int(ppda_baza[skrot].get('pen_taken', 0)), fpl_team_pen_missed)
         pen_conc_cnt = int(ppda_baza[skrot].get('pen_conceded', 0))
-        npxg_tot = max(0.0, xg_tot - pen_taken_cnt * 0.78) if m_cnt > 0 else 0.0
-        npxga_tot = max(0.0, xga_tot - pen_conc_cnt * 0.78) if m_cnt > 0 else 0.0
+        pitch_npxg = float(ppda_baza[skrot].get('NPxG', 0.0) or 0.0)
+        pitch_npxga = float(ppda_baza[skrot].get('NPxGA', 0.0) or 0.0)
+        npxg_tot = pitch_npxg if pitch_npxg > 0 else (max(0.0, xg_tot - pen_taken_cnt * 0.78) if m_cnt > 0 else 0.0)
+        npxga_tot = pitch_npxga if pitch_npxga > 0 else (max(0.0, xga_tot - pen_conc_cnt * 0.78) if m_cnt > 0 else 0.0)
         matched_ppda += 1
     else:
         ppda_val, oppda_val = 11.0, 11.0
@@ -2215,7 +2149,7 @@ html_app = f"""<!DOCTYPE html>
     <span>🕒 {updated_at}</span>
     <span>| Najbliższa: GW{next_gw_num}</span>
     <span>| Forma L5: {l5_label}<span class="info-icon" data-tip="TOP_L5" onclick="event.stopPropagation(); toggleTip(this)" onmouseenter="showTip(this)" onmouseleave="hideTip()">ⓘ</span></span>
-    <span>| Mediana xGC/90: {med_npxgc90:.3f}<span class="info-icon" data-tip="TOP_XGC" onclick="event.stopPropagation(); toggleTip(this)" onmouseenter="showTip(this)" onmouseleave="hideTip()">ⓘ</span></span>
+    <span>| Mediana NPxGC/90: {med_npxgc90:.3f}<span class="info-icon" data-tip="TOP_XGC" onclick="event.stopPropagation(); toggleTip(this)" onmouseenter="showTip(this)" onmouseleave="hideTip()">ⓘ</span></span>
     <span>| Mediana PPDA: {med_ppda:.2f}<span class="info-icon" data-tip="TOP_PPDA" onclick="event.stopPropagation(); toggleTip(this)" onmouseenter="showTip(this)" onmouseleave="hideTip()">ⓘ</span></span>
   </div>
 </div>
@@ -2473,8 +2407,8 @@ const TIPS = {{
     body: 'Ostatnie 5 zakończonych kolejek do podglądu trendu minut i xGI. Silnik xPts wygładza wszystkie rozegrane mecze ciągłą wagą czasową <b>EWMA</b> (czas połowicznego zaniku = <b>6 meczów</b>) stabilizowaną priorem pozycyjnym oraz uwzględnia powroty starterów w xMins.'
   }},
   TOP_XGC: {{
-    title: 'Ligowa mediana xGC/90',
-    body: 'Środkowa wartość oczekiwanych bramek traconych na mecz w Premier League — punkt odniesienia dla silnika xPts, FDR i Scenariuszy.'
+    title: 'Ligowa mediana NPxGC/90',
+    body: 'Środkowa wartość oczekiwanych bramek traconych bez rzutów karnych na mecz w Premier League — punkt odniesienia dla silnika xPts, FDR i Scenariuszy.'
   }},
   TOP_PPDA: {{
     title: 'Ligowa mediana PPDA',
@@ -2483,7 +2417,7 @@ const TIPS = {{
 
   // Zakładka 1: Tabela Premier League
   PL_XG: {{ title: 'xG (Expected Goals)', body: 'Oczekiwane bramki zdobyte. Suma jakości wszystkich oddanych strzałów drużyny.' }},
-  PL_NPXG: {{ title: 'NPxG (Non-Penalty xG)', body: 'Oczekiwane bramki drużyny bez rzutów karnych (odjęto <code>0.78 ×</code> wykonane karne na bazie danych meczowych FPL API).' }},
+  PL_NPXG: {{ title: 'NPxG (Non-Penalty xG)', body: 'Oczekiwane bramki drużyny bez rzutów karnych (wyliczone z PitchAPI na podstawie strzałów bez rzutów karnych).' }},
   PL_XGA: {{ title: 'xGA (Expected Goals Against)', body: 'Oczekiwane bramki stracone — im niższa wartość, tym szczelniejsza defensywa.' }},
   PL_NPXGA: {{ title: 'NPxGA (Non-Penalty xGA)', body: 'Oczekiwane bramki stracone bez rzutów karnych (wyliczone z PitchAPI na podstawie NPxG rywali).' }},
   PL_PPDA: {{ title: 'PPDA (Intensywność pressingu)', body: 'Liczba podań, na jakie zespół pozwala rywalowi na jego połowie, zanim spróbuje odebrać piłkę. <b>Im niższa wartość, tym agresywniejszy pressing.</b><span class="tip-muted">Aktualizowane na żywo z PitchAPI.</span>' }},
