@@ -667,7 +667,7 @@ for _, t_row in teams_df.iterrows():
     ga = int(h_m['team_a_score'].sum() + a_m['team_h_score'].sum()) if m_cnt > 0 else 0
     pts = wins * 3 + draws
 
-   xg_tot = float(xg_by_team.get(tid, 0.0)) if m_cnt > 0 else 0.0
+    xg_tot = float(xg_by_team.get(tid, 0.0)) if m_cnt > 0 else 0.0
     xga_tot = float(team_id_to_xga90.get(tid, 1.4)) * m_cnt if m_cnt > 0 else 0.0
 
     if skrot in ppda_baza and ppda_baza[skrot].get('matches', 0) > 0:
