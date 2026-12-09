@@ -11,27 +11,48 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 PITCH_API_KEY = os.getenv("PITCH_API_KEY", "pk_live_6Vy-DgBM2e7dHVqkAxFduFaZQaZRU4C6uPvbGhtpm88")
-PITCH_CACHE_FILE = "pitchapi_cache_v2.json"
+PITCH_CACHE_FILE = "pitchapi_cache_v3.json"
 
 # ==============================================================================
 # MODUŁ PPDA / OPPDA / NPxG / NPxGA — Żywe dane z PitchAPI (z lokalnym cache)
 # ==============================================================================
-def _pitch_extract_num(obj, paths, default=None):
-    for path in paths:
-        cur = obj
-        ok = True
-        for key in path.split("."):
-            if isinstance(cur, dict) and key in cur and cur[key] is not None:
-                cur = cur[key]
-            else:
-                ok = False
-                break
-        if ok:
-            try:
-                return float(cur)
-            except (TypeError, ValueError):
-                pass
-    return default
+def _unwrap_json(payload):
+    if isinstance(payload, dict) and "data" in payload and payload["data"] is not None:
+        return payload["data"]
+    return payload
+
+def _deep_find_num(obj, target_keys):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            k_norm = str(k).lower().replace("-", "_").replace(" ", "_").strip()
+            if k_norm in target_keys and v is not None and not isinstance(v, (dict, list)):
+                try:
+                    return float(str(v).split()[0])
+                except (TypeError, ValueError):
+                    pass
+        for v in obj.values():
+            res = _deep_find_num(v, target_keys)
+            if res is not None:
+                return res
+    elif isinstance(obj, list):
+        for item in obj:
+            res = _deep_find_num(item, target_keys)
+            if res is not None:
+                return res
+    return None
+
+def _extract_two_sides(payload):
+    unwrapped = _unwrap_json(payload)
+    if isinstance(unwrapped, dict):
+        if isinstance(unwrapped.get("teams"), list) and len(unwrapped["teams"]) >= 2:
+            return unwrapped["teams"][0], unwrapped["teams"][1]
+        if "home" in unwrapped and "away" in unwrapped:
+            return unwrapped["home"], unwrapped["away"]
+        if isinstance(unwrapped.get("home_team"), dict) and isinstance(unwrapped.get("away_team"), dict):
+            return unwrapped["home_team"], unwrapped["away_team"]
+    elif isinstance(unwrapped, list) and len(unwrapped) == 2 and isinstance(unwrapped[0], dict):
+        return unwrapped[0], unwrapped[1]
+    return None, None
 
 def _map_pitch_team_to_short(pitch_name, teams_df):
     aliases = {
@@ -62,21 +83,33 @@ def _map_pitch_team_to_short(pitch_name, teams_df):
 def _parse_pitch_team_stats(stats_json):
     """Wyciąga xG i NPxG dla gospodarzy [0] i gości [1] z /v1/matches/{id}/stats."""
     res = [{"xg": None, "npxg": None}, {"xg": None, "npxg": None}]
-    data = stats_json.get("data", stats_json)
-    groups = data if isinstance(data, list) else data.get("groups", data.get("stats", []))
+    unwrapped = _unwrap_json(stats_json)
+
+    # Wariant 1: obiekt {home: {...}, away: {...}} lub {teams: [{...}, {...}]}
+    s0, s1 = _extract_two_sides(unwrapped)
+    if isinstance(s0, dict) and isinstance(s1, dict):
+        res[0]["npxg"] = _deep_find_num(s0, {"npxg", "non_penalty_xg", "nonpenaltyxg"})
+        res[1]["npxg"] = _deep_find_num(s1, {"npxg", "non_penalty_xg", "nonpenaltyxg"})
+        res[0]["xg"] = _deep_find_num(s0, {"xg", "expected_goals"})
+        res[1]["xg"] = _deep_find_num(s1, {"xg", "expected_goals"})
+        if res[0]["npxg"] is not None or res[0]["xg"] is not None:
+            return res
+
+    # Wariant 2: lista grup statystyk [{title/stats: [{key, stats: [v0, v1]}]}]
+    groups = unwrapped if isinstance(unwrapped, list) else (unwrapped.get("groups", unwrapped.get("stats", [])) if isinstance(unwrapped, dict) else [])
     if not isinstance(groups, list):
         return res
 
     for grp in groups:
         if not isinstance(grp, dict):
             continue
-        items = grp.get("stats", grp.get("items", []))
+        items = grp.get("stats", grp.get("items", [grp]))
         if not isinstance(items, list):
             continue
         for it in items:
             if not isinstance(it, dict):
                 continue
-            k = str(it.get("key", it.get("title", ""))).lower().strip()
+            k = str(it.get("key", it.get("title", it.get("name", "")))).lower().strip()
             vals = it.get("stats", it.get("values", None))
             if isinstance(vals, list) and len(vals) >= 2:
                 v0, v1 = vals[0], vals[1]
@@ -100,8 +133,8 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
     player_npxg_map = {}
     player_pen_att_map = {}
 
-    if not PITCH_API_KEY or "WKLEJ_SWOJ_KLUCZ" in PITCH_API_KEY:
-        print("BŁĄD PitchAPI: nie wklejono klucza API w PITCH_API_KEY!")
+    if not PITCH_API_KEY or "KLUCZ" in PITCH_API_KEY:
+        print("BŁĄD PitchAPI: nie wklejono poprawnego klucza API w PITCH_API_KEY!")
         return klub_wynik, player_npxg_map, player_pen_att_map
 
     api_headers = {"X-API-KEY": PITCH_API_KEY}
@@ -119,29 +152,32 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
         # 1. Znajdź ID Premier League
         r_lg = requests.get(f"{base_url}/leagues", headers=api_headers, timeout=15)
         if r_lg.status_code != 200:
-            print(f"BŁĄD PitchAPI /leagues: HTTP {r_lg.status_code} -> {r_lg.text[:200]}")
+            print(f"BŁĄD PitchAPI /leagues: HTTP {r_lg.status_code} -> {r_lg.text[:250]}")
             return klub_wynik, player_npxg_map, player_pen_att_map
 
-        lg_raw = r_lg.json().get("data", [])
-        lg_list = lg_raw if isinstance(lg_raw, list) else lg_raw.get("leagues", [])
+        lg_raw = _unwrap_json(r_lg.json())
+        lg_list = lg_raw if isinstance(lg_raw, list) else (lg_raw.get("leagues", []) if isinstance(lg_raw, dict) else [])
         pl_id = None
         pl_seasons = []
         for lg in lg_list:
+            if not isinstance(lg, dict):
+                continue
             name_l = str(lg.get("name", "")).lower().strip()
             country_l = str(lg.get("country", lg.get("country_name", lg.get("region", "")))).lower()
-            if name_l == "premier league" and ("england" in country_l or "uk" in country_l or "great britain" in country_l or not country_l):
+            if "premier league" in name_l and ("england" in country_l or "uk" in country_l or "great britain" in country_l or not country_l):
                 pl_id = lg.get("id")
                 pl_seasons = lg.get("seasons", [])
                 break
         if not pl_id:
             for lg in lg_list:
-                if str(lg.get("name", "")).lower().strip() == "premier league":
+                if isinstance(lg, dict) and str(lg.get("name", "")).lower().strip() == "premier league":
                     pl_id = lg.get("id")
                     pl_seasons = lg.get("seasons", [])
                     break
 
         if not pl_id:
-            print(f"BŁĄD PitchAPI: nie znaleziono Premier League wśród {len(lg_list)} lig.")
+            sample_lgs = [f"{x.get('id')}:{x.get('name')}({x.get('country', '')})" for x in lg_list[:10] if isinstance(x, dict)]
+            print(f"BŁĄD PitchAPI: nie znaleziono Premier League. Przykładowe ligi: {sample_lgs}")
             return klub_wynik, player_npxg_map, player_pen_att_map
 
         target_season = "2026/2027"
@@ -151,6 +187,8 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                 target_season = "2026/2027"
             elif "2026/27" in s_names:
                 target_season = "2026/27"
+            elif "2026-2027" in s_names:
+                target_season = "2026-2027"
             else:
                 target_season = s_names[0]
 
@@ -163,63 +201,77 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
             headers=api_headers,
             timeout=20
         )
-        if r_m.status_code != 200:
-            print(f"BŁĄD PitchAPI /matches: HTTP {r_m.status_code} -> {r_m.text[:200]}")
-            return klub_wynik, player_npxg_map, player_pen_att_map
+        matches = []
+        if r_m.status_code == 200:
+            raw_m = _unwrap_json(r_m.json())
+            matches = raw_m if isinstance(raw_m, list) else (raw_m.get("matches", raw_m.get("fixtures", [])) if isinstance(raw_m, dict) else [])
 
-        raw_m = r_m.json().get("data", [])
-        matches = raw_m if isinstance(raw_m, list) else raw_m.get("matches", raw_m.get("fixtures", []))
         if not matches:
             r_m2 = requests.get(f"{base_url}/leagues/{pl_id}/matches", headers=api_headers, timeout=20)
-            raw_m2 = r_m2.json().get("data", [])
-            matches = raw_m2 if isinstance(raw_m2, list) else raw_m2.get("matches", raw_m2.get("fixtures", []))
+            if r_m2.status_code == 200:
+                raw_m2 = _unwrap_json(r_m2.json())
+                matches = raw_m2 if isinstance(raw_m2, list) else (raw_m2.get("matches", raw_m2.get("fixtures", [])) if isinstance(raw_m2, dict) else [])
+            else:
+                print(f"BŁĄD PitchAPI /matches: HTTP {r_m2.status_code} -> {r_m2.text[:250]}")
 
         played_matches = []
         for m in matches:
+            if not isinstance(m, dict):
+                continue
             mid = m.get("id")
-            st = str(m.get("status", "")).lower()
+            st = str(m.get("status", "")).lower().strip()
             fin = m.get("finished")
             sc_h = m.get("score_home", m.get("home_score"))
-            m_date = str(m.get("date", m.get("time_utc", "")))[:10]
+            if sc_h is None and isinstance(m.get("score"), dict):
+                sc_h = m["score"].get("home")
+            m_date = str(m.get("date", m.get("utc_date", m.get("time_utc", m.get("kickoff", m.get("start_time", ""))))))[:10]
             if not mid:
                 continue
-            if m_date and m_date < "2026-08-01":
+            if len(m_date) == 10 and m_date[4] == "-" and m_date < "2026-08-01":
                 continue
-            is_played = (fin is True) or (st in ("played", "finished", "ft", "completed")) or (sc_h is not None and st not in ("not_started", "scheduled", "upcoming", "postponed", "cancelled"))
+            is_played = (
+                (fin is True)
+                or (st in ("played", "finished", "ft", "completed", "full_time"))
+                or (sc_h is not None and st not in ("not_started", "scheduled", "upcoming", "postponed", "cancelled", "ns"))
+            )
             if is_played:
                 played_matches.append(m)
 
-        print(f"   PitchAPI: wykryto {len(played_matches)} rozegranych meczów w sezonie {target_season}.")
+        print(f"   PitchAPI: wszystkich meczów z endpointu={len(matches)}, rozegranych w sezonie={len(played_matches)}.")
+        if matches and not played_matches:
+            print(f"   PitchAPI DEBUG (przykładowy mecz[0]): {json.dumps(matches[0], ensure_ascii=False)[:350]}")
 
-        to_fetch = [m for m in played_matches if m["id"] not in cache]
+        to_fetch = [m for m in played_matches if str(m["id"]) not in cache]
         if to_fetch:
             print(f"   PitchAPI: pobieranie danych meczowych dla {len(to_fetch)} nowych spotkań...")
 
             def _fetch_match_bundle(m_obj):
-                mid = m_obj["id"]
-                # Home / Away nazwy z obiektu meczu
+                mid = str(m_obj["id"])
                 h_obj = m_obj.get("home_team", m_obj.get("home", {}))
                 a_obj = m_obj.get("away_team", m_obj.get("away", {}))
-                h_name = h_obj.get("name", "") if isinstance(h_obj, dict) else str(h_obj)
-                a_name = a_obj.get("name", "") if isinstance(a_obj, dict) else str(a_obj)
-                h_id_pitch = h_obj.get("id") if isinstance(h_obj, dict) else None
-                a_id_pitch = a_obj.get("id") if isinstance(a_obj, dict) else None
+                h_name = h_obj.get("name", "") if isinstance(h_obj, dict) else str(m_obj.get("home_name", h_obj or ""))
+                a_name = a_obj.get("name", "") if isinstance(a_obj, dict) else str(m_obj.get("away_name", a_obj or ""))
+                h_id_pitch = h_obj.get("id") if isinstance(h_obj, dict) else m_obj.get("home_team_id")
+                a_id_pitch = a_obj.get("id") if isinstance(a_obj, dict) else m_obj.get("away_team_id")
 
                 sh_h = _map_pitch_team_to_short(h_name, teams_df)
                 sh_a = _map_pitch_team_to_short(a_name, teams_df)
 
                 # A) Advanced -> PPDA
                 ppda_h, ppda_a = None, None
+                adv_raw_sample = None
                 r_adv = requests.get(f"{base_url}/matches/{mid}/advanced", headers=api_headers, timeout=15)
                 if r_adv.status_code == 200:
-                    t_arr = r_adv.json().get("data", {}).get("teams", [])
-                    if len(t_arr) == 2:
+                    adv_json = r_adv.json()
+                    adv_raw_sample = json.dumps(adv_json, ensure_ascii=False)[:300]
+                    t0, t1 = _extract_two_sides(adv_json)
+                    if isinstance(t0, dict) and isinstance(t1, dict):
                         if not sh_h:
-                            sh_h = _map_pitch_team_to_short(t_arr[0].get("team", {}).get("name", ""), teams_df)
+                            sh_h = _map_pitch_team_to_short(t0.get("team", {}).get("name", t0.get("name", "")), teams_df)
                         if not sh_a:
-                            sh_a = _map_pitch_team_to_short(t_arr[1].get("team", {}).get("name", ""), teams_df)
-                        ppda_h = _pitch_extract_num(t_arr[0], ["defending.ppda", "stats.defending.ppda", "ppda"])
-                        ppda_a = _pitch_extract_num(t_arr[1], ["defending.ppda", "stats.defending.ppda", "ppda"])
+                            sh_a = _map_pitch_team_to_short(t1.get("team", {}).get("name", t1.get("name", "")), teams_df)
+                        ppda_h = _deep_find_num(t0, {"ppda"})
+                        ppda_a = _deep_find_num(t1, {"ppda"})
 
                 # B) Stats -> NPxG / xG drużyny
                 npxg_h, npxg_a = None, None
@@ -234,8 +286,8 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                 sum_npxg_shots = [0.0, 0.0]
                 r_sh = requests.get(f"{base_url}/matches/{mid}/shots", headers=api_headers, timeout=15)
                 if r_sh.status_code == 200:
-                    sh_raw = r_sh.json().get("data", [])
-                    sh_arr = sh_raw if isinstance(sh_raw, list) else sh_raw.get("shots", [])
+                    sh_raw = _unwrap_json(r_sh.json())
+                    sh_arr = sh_raw if isinstance(sh_raw, list) else (sh_raw.get("shots", []) if isinstance(sh_raw, dict) else [])
                     for s in sh_arr:
                         if not isinstance(s, dict):
                             continue
@@ -249,13 +301,20 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                         p_obj = s.get("player", {})
                         p_name = p_obj.get("name", "") if isinstance(p_obj, dict) else str(s.get("player_name", p_obj or ""))
                         t_s_id = s.get("team_id") or (s.get("team", {}).get("id") if isinstance(s.get("team"), dict) else None)
+                        t_s_name = s.get("team_name") or (s.get("team", {}).get("name") if isinstance(s.get("team"), dict) else "")
                         is_home_s = s.get("is_home")
 
                         side_idx = None
-                        if is_home_s is True or (h_id_pitch and t_s_id == h_id_pitch):
+                        if is_home_s is True or (h_id_pitch is not None and t_s_id == h_id_pitch):
                             side_idx = 0
-                        elif is_home_s is False or (a_id_pitch and t_s_id == a_id_pitch):
+                        elif is_home_s is False or (a_id_pitch is not None and t_s_id == a_id_pitch):
                             side_idx = 1
+                        elif t_s_name:
+                            sh_shot_t = _map_pitch_team_to_short(t_s_name, teams_df)
+                            if sh_shot_t and sh_shot_t == sh_h:
+                                side_idx = 0
+                            elif sh_shot_t and sh_shot_t == sh_a:
+                                side_idx = 1
 
                         if side_idx is not None and not is_pen_s:
                             sum_npxg_shots[side_idx] += xg_s
@@ -274,7 +333,7 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                     npxg_a = round(sum_npxg_shots[1], 4)
 
                 if not sh_h or not sh_a:
-                    return mid, None
+                    return mid, None, adv_raw_sample
 
                 return mid, {
                     "teams": [
@@ -282,17 +341,23 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                         {"short": sh_a, "ppda": ppda_a, "npxg": npxg_a or 0.0},
                     ],
                     "shots": shots_list
-                }
+                }, adv_raw_sample
 
+            sample_logged = False
             with ThreadPoolExecutor(max_workers=6) as pool:
                 futures = [pool.submit(_fetch_match_bundle, m) for m in to_fetch]
                 for fut in as_completed(futures):
                     try:
-                        mid_res, entry = fut.result()
+                        mid_res, entry, adv_sample = fut.result()
                         if entry:
                             cache[mid_res] = entry
-                    except Exception:
-                        pass
+                        elif not sample_logged and adv_sample:
+                            print(f"   PitchAPI DEBUG (/advanced przykładowy): {adv_sample}")
+                            sample_logged = True
+                    except Exception as ex_f:
+                        if not sample_logged:
+                            print(f"   PitchAPI DEBUG (wyjątek meczu): {ex_f}")
+                            sample_logged = True
 
             try:
                 with open(PITCH_CACHE_FILE, "w", encoding="utf-8") as f:
@@ -302,10 +367,10 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
 
         # 3. Agregacja klubów (PPDA, OPPDA, NPxG, NPxGA) oraz strzałów piłkarzy
         agg_clubs = {}
-        agg_players_raw = {}  # (norm_name, team_short) -> {'npxg': float, 'pen_att': int}
+        agg_players_raw = {}
 
         for m in played_matches:
-            entry = cache.get(m["id"])
+            entry = cache.get(str(m["id"]))
             if not entry or "teams" not in entry or len(entry["teams"]) != 2:
                 continue
             for idx_side in (0, 1):
@@ -361,7 +426,7 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
 
         print(f"PitchAPI: załadowano PPDA/OPPDA/NPxG/NPxGA dla {len(klub_wynik)} klubów oraz NPxG dla {len(player_npxg_map)} piłkarzy.")
     except Exception as e:
-        print(f"Ostrzeżenie PitchAPI ({e}) — używam wartości awaryjnych.")
+        print(f"Ostrzeżenie PitchAPI ({type(e).__name__}: {e}) — używam wartości awaryjnych.")
 
     return klub_wynik, player_npxg_map, player_pen_att_map
 def norm_txt(s):
