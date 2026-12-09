@@ -11,7 +11,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 PITCH_API_KEY = os.getenv("PITCH_API_KEY", "pk_live_6Vy-DgBM2e7dHVqkAxFduFaZQaZRU4C6uPvbGhtpm88")
-PITCH_CACHE_FILE = "pitchapi_cache_v3.json"
+PITCH_CACHE_FILE = "pitchapi_cache_v4.json"
 
 # ==============================================================================
 # MODUŁ PPDA / OPPDA / NPxG / NPxGA — Żywe dane z PitchAPI (z lokalnym cache)
@@ -149,7 +149,7 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
             cache = {}
 
     try:
-        # 1. Znajdź ID Premier League
+        # 1. Znajdź właściwą angielską Premier League (weryfikując kluby z FPL)
         r_lg = requests.get(f"{base_url}/leagues", headers=api_headers, timeout=15)
         if r_lg.status_code != 200:
             print(f"BŁĄD PitchAPI /leagues: HTTP {r_lg.status_code} -> {r_lg.text[:250]}")
@@ -157,62 +157,79 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
 
         lg_raw = _unwrap_json(r_lg.json())
         lg_list = lg_raw if isinstance(lg_raw, list) else (lg_raw.get("leagues", []) if isinstance(lg_raw, dict) else [])
+
+        cand_leagues = [
+            lg for lg in lg_list
+            if isinstance(lg, dict) and "premier league" in str(lg.get("name", "")).lower()
+        ]
+        def _lg_priority(lg):
+            blob = json.dumps(lg, ensure_ascii=False).lower()
+            name_exact = str(lg.get("name", "")).lower().strip() == "premier league"
+            if "england" in blob or "united kingdom" in blob or '"eng"' in blob:
+                return (0, 0 if name_exact else 1)
+            return (1, 0 if name_exact else 1)
+
+        cand_leagues.sort(key=_lg_priority)
+
         pl_id = None
-        pl_seasons = []
-        for lg in lg_list:
-            if not isinstance(lg, dict):
+        target_season = "2026/2027"
+        matches = []
+
+        for lg in cand_leagues:
+            cid = lg.get("id")
+            if not cid:
                 continue
-            name_l = str(lg.get("name", "")).lower().strip()
-            country_l = str(lg.get("country", lg.get("country_name", lg.get("region", "")))).lower()
-            if "premier league" in name_l and ("england" in country_l or "uk" in country_l or "great britain" in country_l or not country_l):
-                pl_id = lg.get("id")
-                pl_seasons = lg.get("seasons", [])
+            pl_seasons = lg.get("seasons", [])
+            cand_season = "2026/2027"
+            if isinstance(pl_seasons, list) and pl_seasons:
+                s_names = [str(s.get("name", s) if isinstance(s, dict) else s) for s in pl_seasons]
+                for pref in ("2026/2027", "2026/27", "2026-2027"):
+                    if pref in s_names:
+                        cand_season = pref
+                        break
+                else:
+                    cand_season = s_names[0]
+
+            cand_matches = []
+            r_m = requests.get(
+                f"{base_url}/leagues/{cid}/matches",
+                params={"season": cand_season},
+                headers=api_headers,
+                timeout=20
+            )
+            if r_m.status_code == 200:
+                raw_m = _unwrap_json(r_m.json())
+                cand_matches = raw_m if isinstance(raw_m, list) else (raw_m.get("matches", raw_m.get("fixtures", [])) if isinstance(raw_m, dict) else [])
+            if not cand_matches:
+                r_m2 = requests.get(f"{base_url}/leagues/{cid}/matches", headers=api_headers, timeout=20)
+                if r_m2.status_code == 200:
+                    raw_m2 = _unwrap_json(r_m2.json())
+                    cand_matches = raw_m2 if isinstance(raw_m2, list) else (raw_m2.get("matches", raw_m2.get("fixtures", [])) if isinstance(raw_m2, dict) else [])
+
+            # Sprawdź czy mecze tej ligi zawierają prawdziwe kluby angielskiej Premier League
+            epl_hits = 0
+            for m_chk in cand_matches[:15]:
+                if not isinstance(m_chk, dict):
+                    continue
+                h_o = m_chk.get("home_team", m_chk.get("home", {}))
+                a_o = m_chk.get("away_team", m_chk.get("away", {}))
+                hn = h_o.get("name", "") if isinstance(h_o, dict) else str(m_chk.get("home_name", h_o or ""))
+                an = a_o.get("name", "") if isinstance(a_o, dict) else str(m_chk.get("away_name", a_o or ""))
+                if _map_pitch_team_to_short(hn, teams_df) or _map_pitch_team_to_short(an, teams_df):
+                    epl_hits += 1
+
+            if epl_hits >= 2:
+                pl_id = cid
+                target_season = cand_season
+                matches = cand_matches
                 break
-        if not pl_id:
-            for lg in lg_list:
-                if isinstance(lg, dict) and str(lg.get("name", "")).lower().strip() == "premier league":
-                    pl_id = lg.get("id")
-                    pl_seasons = lg.get("seasons", [])
-                    break
 
         if not pl_id:
-            sample_lgs = [f"{x.get('id')}:{x.get('name')}({x.get('country', '')})" for x in lg_list[:10] if isinstance(x, dict)]
-            print(f"BŁĄD PitchAPI: nie znaleziono Premier League. Przykładowe ligi: {sample_lgs}")
+            found_info = [f"{x.get('id')}:{x.get('name')}" for x in cand_leagues]
+            print(f"BŁĄD PitchAPI: żadna z lig ({found_info}) nie zawiera klubów angielskiej Premier League.")
             return klub_wynik, player_npxg_map, player_pen_att_map
 
-        target_season = "2026/2027"
-        if isinstance(pl_seasons, list) and pl_seasons:
-            s_names = [str(s.get("name", s) if isinstance(s, dict) else s) for s in pl_seasons]
-            if "2026/2027" in s_names:
-                target_season = "2026/2027"
-            elif "2026/27" in s_names:
-                target_season = "2026/27"
-            elif "2026-2027" in s_names:
-                target_season = "2026-2027"
-            else:
-                target_season = s_names[0]
-
-        print(f"   PitchAPI: znaleziono Premier League (id={pl_id}, sezon={target_season})...")
-
-        # 2. Pobierz mecze z sezonu 2026/2027
-        r_m = requests.get(
-            f"{base_url}/leagues/{pl_id}/matches",
-            params={"season": target_season},
-            headers=api_headers,
-            timeout=20
-        )
-        matches = []
-        if r_m.status_code == 200:
-            raw_m = _unwrap_json(r_m.json())
-            matches = raw_m if isinstance(raw_m, list) else (raw_m.get("matches", raw_m.get("fixtures", [])) if isinstance(raw_m, dict) else [])
-
-        if not matches:
-            r_m2 = requests.get(f"{base_url}/leagues/{pl_id}/matches", headers=api_headers, timeout=20)
-            if r_m2.status_code == 200:
-                raw_m2 = _unwrap_json(r_m2.json())
-                matches = raw_m2 if isinstance(raw_m2, list) else (raw_m2.get("matches", raw_m2.get("fixtures", [])) if isinstance(raw_m2, dict) else [])
-            else:
-                print(f"BŁĄD PitchAPI /matches: HTTP {r_m2.status_code} -> {r_m2.text[:250]}")
+        print(f"   PitchAPI: potwierdzono angielską Premier League (id={pl_id}, sezon={target_season})...")
 
         played_matches = []
         for m in matches:
@@ -424,6 +441,8 @@ def pobierz_dane_pitch_api(teams_df, df_catalog):
                 player_npxg_map[eid] = player_npxg_map.get(eid, 0.0) + vals["npxg"]
                 player_pen_att_map[eid] = player_pen_att_map.get(eid, 0) + vals["pen_att"]
 
+        if "ARS" in klub_wynik:
+            print(f"   PitchAPI SAMPLE (ARS): {klub_wynik['ARS']}")
         print(f"PitchAPI: załadowano PPDA/OPPDA/NPxG/NPxGA dla {len(klub_wynik)} klubów oraz NPxG dla {len(player_npxg_map)} piłkarzy.")
     except Exception as e:
         print(f"Ostrzeżenie PitchAPI ({type(e).__name__}: {e}) — używam wartości awaryjnych.")
