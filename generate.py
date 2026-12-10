@@ -14,24 +14,6 @@ PITCH_API_KEY = os.getenv("PITCH_API_KEY", "pk_live_6Vy-DgBM2e7dHVqkAxFduFaZQaZR
 PITCH_CACHE_FILE = "pitchapi_cache_v10.json"
 
 # ==============================================================================
-# USTAWIENIA NPxG / NPxGA
-# ==============================================================================
-# Tryb tymczasowy: NPxG = xG oraz NPxGA = xGA (do czasu naprawy danych NPxG w Understat).
-#   "xg"   -> NPxG = xG,  NPxGA = xGA   (obecnie)
-#   "calc" -> NPxG/NPxGA wyliczone przez skrypt (PitchAPI / karne z FPL) - dalej liczone w tle
-NPXG_SOURCE = "xg"
-
-# WKLEJ TUTAJ DANE Z UNDERSTAT (tabela ligowa EPL, kolumny NPxG oraz NPxGA).
-# Wpisy mają PIERWSZEŃSTWO nad NPXG_SOURCE - po wklejeniu cały plik (xGD, FDR, xPts,
-# planer, chipy, BUK...) przelicza się na danych z Understat. Kluby bez wpisu zostają w trybie powyżej.
-# Format:  "Klub": (NPxG, NPxGA),
-# Klucz = skrót FPL ("ARS") albo pełna nazwa jak w Understat ("Arsenal", "Manchester City").
-UNDERSTAT_NPXG = {
-    # "ARS": (22.10, 12.45),
-    # "Manchester City": (25.00, 17.00),
-}
-
-# ==============================================================================
 # MODUŁ PPDA / OPPDA / NPxG / NPxGA — Żywe dane z PitchAPI (z lokalnym cache)
 # ==============================================================================
 def _unwrap_json(payload):
@@ -637,9 +619,7 @@ def _calc_player_npxg(row):
         return min(xg_fpl, round(pitch_player_npxg[eid], 2))
     return round(xg_fpl, 2)
 
-# NPxG_calc = wartość wyliczona (PitchAPI / karne) - liczona zawsze, NPxG = wartość używana w całym pliku
-df_p['NPxG_calc'] = df_p.apply(_calc_player_npxg, axis=1)
-df_p['NPxG'] = df_p['NPxG_calc'] if NPXG_SOURCE == "calc" else df_p['xG']
+df_p['NPxG'] = df_p.apply(_calc_player_npxg, axis=1)
 
 df_p['xA'] = safe_num_col(elements_df, 'expected_assists', 0.0)
 df_p['xGChain'] = (
@@ -748,34 +728,6 @@ gkp_agg = gkp_df.groupby('team').agg({'xgc_f': 'sum', 'min_f': 'sum'})
 gkp_xgc90_map = np.where(gkp_agg['min_f'] > 0, (gkp_agg['xgc_f'] / gkp_agg['min_f']) * 90.0, 1.4)
 team_id_to_xga90 = dict(zip(gkp_agg.index, gkp_xgc90_map))
 
-def _resolve_understat_overrides(raw, teams_df):
-    """Zamienia UNDERSTAT_NPXG na {skrót_FPL: (NPxG|None, NPxGA|None)}. Klucz: skrót FPL lub pełna nazwa klubu."""
-    out = {}
-    shorts = {str(s).strip().upper(): str(s).strip() for s in teams_df['short_name']}
-    for key, val in (raw or {}).items():
-        k = str(key).strip()
-        short = shorts.get(k.upper()) or _map_pitch_team_to_short(k, teams_df)
-        if not short:
-            print(f"   UWAGA UNDERSTAT_NPXG: nie rozpoznano klubu '{k}' - wpis pominięty.")
-            continue
-        try:
-            if isinstance(val, dict):
-                v_np, v_npa = val.get('NPxG'), val.get('NPxGA')
-            else:
-                v_np, v_npa = val
-            v_np = None if v_np is None else float(v_np)
-            v_npa = None if v_npa is None else float(v_npa)
-        except (TypeError, ValueError):
-            print(f"   UWAGA UNDERSTAT_NPXG: zły format wartości dla '{k}' (oczekiwano (NPxG, NPxGA)) - wpis pominięty.")
-            continue
-        out[short] = (v_np, v_npa)
-    return out
-
-understat_ovr = _resolve_understat_overrides(UNDERSTAT_NPXG, teams_df)
-if NPXG_SOURCE not in ("xg", "calc"):
-    print(f"   UWAGA: NPXG_SOURCE='{NPXG_SOURCE}' nieznane - używam trybu 'xg'.")
-    NPXG_SOURCE = "xg"
-
 clubs_rows = []
 matched_ppda = 0
 for _, t_row in teams_df.iterrows():
@@ -814,32 +766,15 @@ for _, t_row in teams_df.iterrows():
         npxg_tot = npxg_fpl
         npxga_tot = xga_tot
 
-    # npxg_tot / npxga_tot to wartości WYLICZONE (PitchAPI / karne) - zachowujemy je jako *_calc.
-    npxg_calc, npxga_calc = npxg_tot, npxga_tot
-    # Wartości używane w całym pliku: tryb bazowy, a nad nim ewentualne dane z Understat.
-    if NPXG_SOURCE == "calc":
-        npxg_tot, npxga_tot = npxg_calc, npxga_calc
-    else:
-        npxg_tot, npxga_tot = xg_tot, xga_tot
-    if skrot in understat_ovr:
-        us_np, us_npa = understat_ovr[skrot]
-        if us_np is not None:
-            npxg_tot = us_np
-        if us_npa is not None:
-            npxga_tot = us_npa
-
     clubs_rows.append({
         'team': tname, 'Skrót': skrot, 'matches': m_cnt,
         'wins': wins, 'draws': draws, 'loses': loses,
         'goals': goals, 'ga': ga, 'points': pts,
         'xG': xg_tot, 'NPxG': npxg_tot, 'xGA': xga_tot, 'NPxGA': npxga_tot,
-        'NPxG_calc': npxg_calc, 'NPxGA_calc': npxga_calc,
         'PPDA': ppda_val, 'OPPDA': oppda_val, '_gd': goals - ga
     })
 
 print(f"Dopasowano bazę PPDA/OPPDA dla {matched_ppda}/{len(clubs_rows)} klubów.")
-print(f"NPxG/NPxGA: tryb '{NPXG_SOURCE}' ({'NPxG = xG, NPxGA = xGA' if NPXG_SOURCE == 'xg' else 'wartości wyliczone'}); "
-      f"dane z Understat nadpisują {len(understat_ovr)}/{len(clubs_rows)} klubów.")
 
 df_clubs = pd.DataFrame(clubs_rows).sort_values(
     by=['points', '_gd', 'goals'], ascending=[False, False, False]
@@ -1464,7 +1399,7 @@ for _, p in df_p.iterrows():
             age = max(0, ref_gw_ewma - gw_id_h)
             w = math.exp(-ewma_lam * age)
             w_min_sum += w * h['min']
-            npxg_h = max(0.0, h['xg'] - (h['pen_att'] * 0.78 if NPXG_SOURCE == "calc" else 0.0))
+            npxg_h = max(0.0, h['xg'] - h['pen_att'] * 0.78)
             w_npxg_sum += w * npxg_h
             w_xa_sum += w * h['xa']
             w_dc_sum += w * h['dc']
@@ -1908,18 +1843,6 @@ json_def_squad = _safe_json_dumps(default_planer_squad)
 json_def_targets = _safe_json_dumps(default_planer_targets)
 
 print("5/5 Budowanie pliku index.html...")
-# Teksty podpowiedzi (ⓘ) dla NPxG / NPxGA - zależne od trybu (bez apostrofów: trafiają do JS w pojedynczych cudzysłowach)
-_n_us = len(understat_ovr)
-_us_txt = f"Dane z Understat (wklejone ręcznie) dla {_n_us}/{len(df_clubs)} klubów. " if _n_us > 0 else ""
-if NPXG_SOURCE == "calc":
-    npxg_tip_body = _us_txt + "Oczekiwane bramki drużyny bez rzutów karnych (wyliczone przez skrypt z PitchAPI i karnych z FPL)."
-    npxga_tip_body = _us_txt + "Oczekiwane bramki stracone bez rzutów karnych (wyliczone przez skrypt z PitchAPI na podstawie NPxG rywali)."
-else:
-    _rest = " Pozostałe kluby: równe xG." if _n_us > 0 else ""
-    npxg_tip_body = _us_txt + "Tryb tymczasowy: <b>NPxG = xG</b> (do czasu naprawy danych NPxG w Understat)." + _rest
-    _rest_a = " Pozostałe kluby: równe xGA." if _n_us > 0 else ""
-    npxga_tip_body = _us_txt + "Tryb tymczasowy: <b>NPxGA = xGA</b> (do czasu naprawy danych NPxG w Understat)." + _rest_a
-
 html_app = f"""<!DOCTYPE html>
 <html lang="pl">
 <head>
@@ -2496,9 +2419,9 @@ const TIPS = {{
 
   // Zakładka 1: Tabela Premier League
   PL_XG: {{ title: 'xG (Expected Goals)', body: 'Oczekiwane bramki zdobyte. Suma jakości wszystkich oddanych strzałów drużyny.' }},
-  PL_NPXG: {{ title: 'NPxG (Non-Penalty xG)', body: '{npxg_tip_body}' }},
+  PL_NPXG: {{ title: 'NPxG (Non-Penalty xG)', body: 'Oczekiwane bramki drużyny bez rzutów karnych (wyliczone z PitchAPI na podstawie strzałów bez rzutów karnych).' }},
   PL_XGA: {{ title: 'xGA (Expected Goals Against)', body: 'Oczekiwane bramki stracone — im niższa wartość, tym szczelniejsza defensywa.' }},
-  PL_NPXGA: {{ title: 'NPxGA (Non-Penalty xGA)', body: '{npxga_tip_body}' }},
+  PL_NPXGA: {{ title: 'NPxGA (Non-Penalty xGA)', body: 'Oczekiwane bramki stracone bez rzutów karnych (wyliczone z PitchAPI na podstawie NPxG rywali).' }},
   PL_PPDA: {{ title: 'PPDA (Intensywność pressingu)', body: 'Liczba podań, na jakie zespół pozwala rywalowi na jego połowie, zanim spróbuje odebrać piłkę. <b>Im niższa wartość, tym agresywniejszy pressing.</b><span class="tip-muted">Aktualizowane na żywo z PitchAPI.</span>' }},
   PL_OPPDA: {{ title: 'OPPDA (Odporność na pressing)', body: 'Średnia liczba podań, jaką drużyna wymienia na własnej połowie przed atakiem rywala. <b>Im wyższa wartość</b>, tym łatwiej zespół rozgrywa piłkę.' }},
   PL_TAKT: {{ title: 'Taktyczne xGC90', body: 'Skorygowane zagrożenie defensywne z gry na mecz (<b>NPxGA / mecze × mnożnik stylu</b>):<br>• ostry pressing (&lt;11) + szczelna obrona (&lt;1.2) → <b>×0.85</b><br>• ostry pressing (&lt;11) + dziurawa obrona (≥1.2) → <b>×1.20</b><br>• głęboki blok (&gt;14) + szczelna obrona (&lt;1.2) → <b>×0.90</b><br>• głęboki blok (&gt;14) + słaba obrona (≥1.2) → <b>×1.05</b>.' }},
