@@ -14,6 +14,50 @@ PITCH_API_KEY = os.getenv("PITCH_API_KEY", "pk_live_6Vy-DgBM2e7dHVqkAxFduFaZQaZR
 PITCH_CACHE_FILE = "pitchapi_cache_v10.json"
 
 # ==============================================================================
+# USTAWIENIA NPxG / NPxGA
+# ==============================================================================
+# Tryb tymczasowy: NPxG = xG oraz NPxGA = xGA (do czasu naprawy danych NPxG w Understat).
+#   "xg"   -> NPxG = xG,  NPxGA = xGA   (obecnie)
+#   "calc" -> NPxG/NPxGA wyliczone przez skrypt (PitchAPI / karne z FPL) - dalej liczone w tle
+NPXG_SOURCE = "xg"
+
+# WKLEJ TUTAJ DANE Z UNDERSTAT (tabela ligowa EPL, kolumny NPxG oraz NPxGA).
+# Wpisy mają PIERWSZEŃSTWO nad NPXG_SOURCE - po wklejeniu cały plik (xGD, FDR, xPts,
+# planer, chipy, BUK...) przelicza się na danych z Understat. Kluby bez wpisu zostają w trybie powyżej.
+# Format:  "Klub": (NPxG, NPxGA),
+# Klucz = skrót FPL ("ARS") albo pełna nazwa jak w Understat ("Arsenal", "Manchester City").
+UNDERSTAT_NPXG = {
+    # "ARS": (22.10, 12.45),
+    # "Manchester City": (25.00, 17.00),
+}
+
+# ==============================================================================
+# USTAWIENIA FDR (wskaźnik trudności rywala)
+# ==============================================================================
+# "v2"     = nowy model: siła klubów z korektą o terminarz i skurczeniem do średniej, trudność w PUNKTACH FPL
+#            osobno dla ataku (MID/FWD) i obrony (DEF/GKP), skala 1-5, dom/wyjazd wchodzi do modelu (bez "+1 za wyjazd").
+# "legacy" = poprzedni system (klasy z rankingu kwartylowego 1-4, wyjazd = +1 klasy)
+FDR_MODEL = "v2"
+
+# --- parametry modelu v2 ---
+FDR_ETA = None                  # czynnik gospodarza na stronę (gole u siebie / na wyjeździe = ETA^2). None = z wyników sezonu (z przybliżeniem do 1.12)
+FDR_CV_XG = None                # zmienność xG drużyny w meczu (CV). None = zmierz z danych kolejka po kolejce (jeśli się nie da: 0.58)
+FDR_TAU = 0.07                  # trwała "ponad-xG" przewaga/słabość (bramkarz, wykończenie), względnie. Do skalibrowania backtestem
+FDR_THRESHOLDS = (0.15, 0.40)   # progi klas w punktach FPL na mecz: |Δ|<0.15 -> 3; 0.15..0.40 -> 2 lub 4; >0.40 -> 1 lub 5
+FDR_K_ATTACK = None             # bazowe punkty ofensywne MID/FWD na mecz. None = z tabeli graczy (fallback 1.6)
+FDR_RHO_MIN = 0.25              # minimalny współczynnik zaufania do ocen (zabezpieczenie na początku sezonu)
+FDR_MIN_MATCHES = 6             # poniżej tylu meczów na klub: bez korekty o terminarz, oceny mocno skurczone (FDR_RHO_MIN)
+
+# --- tylko tryb "legacy" ---
+# Siła obrony/ataku rywala = (1 - w) * (xG-owa wartość na mecz) + w * (faktyczne gole na mecz). 0.0 = czyste xGA / NPxG.
+FDR_GOALS_WEIGHT = 0.25
+# True = dawny skokowy mnożnik "stylu" z PPDA (x0.85 / x0.90 / x1.05 / x1.20) w FDR Atak.
+FDR_USE_PPDA_MOD = False
+
+SCRIPT_VERSION = "2026-12-11 | FDR v2 (5 klas) | NPxG = xG"
+print(f"[generate.py] wersja: {SCRIPT_VERSION} | FDR_MODEL={FDR_MODEL} | NPXG_SOURCE={NPXG_SOURCE}")
+
+# ==============================================================================
 # MODUŁ PPDA / OPPDA / NPxG / NPxGA — Żywe dane z PitchAPI (z lokalnym cache)
 # ==============================================================================
 def _unwrap_json(payload):
@@ -619,7 +663,9 @@ def _calc_player_npxg(row):
         return min(xg_fpl, round(pitch_player_npxg[eid], 2))
     return round(xg_fpl, 2)
 
-df_p['NPxG'] = df_p.apply(_calc_player_npxg, axis=1)
+# NPxG_calc = wartość wyliczona (PitchAPI / karne) - liczona zawsze, NPxG = wartość używana w całym pliku
+df_p['NPxG_calc'] = df_p.apply(_calc_player_npxg, axis=1)
+df_p['NPxG'] = df_p['NPxG_calc'] if NPXG_SOURCE == "calc" else df_p['xG']
 
 df_p['xA'] = safe_num_col(elements_df, 'expected_assists', 0.0)
 df_p['xGChain'] = (
@@ -728,6 +774,34 @@ gkp_agg = gkp_df.groupby('team').agg({'xgc_f': 'sum', 'min_f': 'sum'})
 gkp_xgc90_map = np.where(gkp_agg['min_f'] > 0, (gkp_agg['xgc_f'] / gkp_agg['min_f']) * 90.0, 1.4)
 team_id_to_xga90 = dict(zip(gkp_agg.index, gkp_xgc90_map))
 
+def _resolve_understat_overrides(raw, teams_df):
+    """Zamienia UNDERSTAT_NPXG na {skrót_FPL: (NPxG|None, NPxGA|None)}. Klucz: skrót FPL lub pełna nazwa klubu."""
+    out = {}
+    shorts = {str(s).strip().upper(): str(s).strip() for s in teams_df['short_name']}
+    for key, val in (raw or {}).items():
+        k = str(key).strip()
+        short = shorts.get(k.upper()) or _map_pitch_team_to_short(k, teams_df)
+        if not short:
+            print(f"   UWAGA UNDERSTAT_NPXG: nie rozpoznano klubu '{k}' - wpis pominięty.")
+            continue
+        try:
+            if isinstance(val, dict):
+                v_np, v_npa = val.get('NPxG'), val.get('NPxGA')
+            else:
+                v_np, v_npa = val
+            v_np = None if v_np is None else float(v_np)
+            v_npa = None if v_npa is None else float(v_npa)
+        except (TypeError, ValueError):
+            print(f"   UWAGA UNDERSTAT_NPXG: zły format wartości dla '{k}' (oczekiwano (NPxG, NPxGA)) - wpis pominięty.")
+            continue
+        out[short] = (v_np, v_npa)
+    return out
+
+understat_ovr = _resolve_understat_overrides(UNDERSTAT_NPXG, teams_df)
+if NPXG_SOURCE not in ("xg", "calc"):
+    print(f"   UWAGA: NPXG_SOURCE='{NPXG_SOURCE}' nieznane - używam trybu 'xg'.")
+    NPXG_SOURCE = "xg"
+
 clubs_rows = []
 matched_ppda = 0
 for _, t_row in teams_df.iterrows():
@@ -766,15 +840,32 @@ for _, t_row in teams_df.iterrows():
         npxg_tot = npxg_fpl
         npxga_tot = xga_tot
 
+    # npxg_tot / npxga_tot to wartości WYLICZONE (PitchAPI / karne) - zachowujemy je jako *_calc.
+    npxg_calc, npxga_calc = npxg_tot, npxga_tot
+    # Wartości używane w całym pliku: tryb bazowy, a nad nim ewentualne dane z Understat.
+    if NPXG_SOURCE == "calc":
+        npxg_tot, npxga_tot = npxg_calc, npxga_calc
+    else:
+        npxg_tot, npxga_tot = xg_tot, xga_tot
+    if skrot in understat_ovr:
+        us_np, us_npa = understat_ovr[skrot]
+        if us_np is not None:
+            npxg_tot = us_np
+        if us_npa is not None:
+            npxga_tot = us_npa
+
     clubs_rows.append({
         'team': tname, 'Skrót': skrot, 'matches': m_cnt,
         'wins': wins, 'draws': draws, 'loses': loses,
         'goals': goals, 'ga': ga, 'points': pts,
         'xG': xg_tot, 'NPxG': npxg_tot, 'xGA': xga_tot, 'NPxGA': npxga_tot,
+        'NPxG_calc': npxg_calc, 'NPxGA_calc': npxga_calc,
         'PPDA': ppda_val, 'OPPDA': oppda_val, '_gd': goals - ga
     })
 
 print(f"Dopasowano bazę PPDA/OPPDA dla {matched_ppda}/{len(clubs_rows)} klubów.")
+print(f"NPxG/NPxGA: tryb '{NPXG_SOURCE}' ({'NPxG = xG, NPxGA = xGA' if NPXG_SOURCE == 'xg' else 'wartości wyliczone'}); "
+      f"dane z Understat nadpisują {len(understat_ovr)}/{len(clubs_rows)} klubów.")
 
 df_clubs = pd.DataFrame(clubs_rows).sort_values(
     by=['points', '_gd', 'goals'], ascending=[False, False, False]
@@ -809,58 +900,223 @@ else:
 
 med_ppda = float(np.median(df_clubs['PPDA']))
 
-def calc_takt_xgc90(r):
-    m_s = max(float(r['matches']), 1.0)
-    xgc_m = r['NPxGA'] / m_s
-    ppda = r['PPDA']
-    if ppda < 11 and xgc_m < 1.2: mod = 0.85
-    elif ppda < 11 and xgc_m >= 1.2: mod = 1.2
-    elif ppda > 14 and xgc_m < 1.2: mod = 0.9
-    elif ppda > 14 and xgc_m >= 1.2: mod = 1.05
-    else: mod = 1.0
-    return xgc_m * mod
+def _calc_q_fdr_1_4(series, higher_is_harder=True):
+    """Skala bazowa 1-4 wg rankingu klubów (20/30/30/20%). 1 = najłatwiejszy rywal, 4 = najtrudniejszy."""
+    ranks = series.rank(ascending=higher_is_harder, method='average')
+    n = max(len(series), 1)
+    return [1 if r / n <= 0.20 else (2 if r / n <= 0.50 else (3 if r / n <= 0.80 else 4)) for r in ranks]
 
-df_clubs['Taktyczne xGC90'] = df_clubs.apply(calc_takt_xgc90, axis=1)
-df_clubs['xGD'] = (df_clubs['NPxG'] - df_clubs['NPxGA']) / m_denom
+# ------------------------------------------------------------------------------
+# FDR v2: siła klubów (korekta o terminarz + skurczenie), trudność w punktach FPL, skala 1-5
+# ------------------------------------------------------------------------------
+def _fdr_e_def(lam):
+    """Oczekiwane punkty FPL obrońcy/bramkarza z czystego konta i straconych goli (Poisson): 4*P(0) - E[floor(GC/2)]."""
+    p = math.exp(-lam); e = 4.0 * p; pk = p
+    for k in range(1, 40):
+        pk *= lam / k
+        e -= (k // 2) * pk
+    return e
 
-def calc_fdr_overall(r):
-    xga_m = r['NPxGA'] / max(float(r['matches']), 1.0)
-    if r['PPDA'] < med_ppda and xga_m <= med_npxgc90:
-        mod_ppda = 0.15
-    elif r['PPDA'] > 15 and xga_m > med_npxgc90:
-        mod_ppda = -0.15
+def _fdr_cls_from_delta(d):
+    t1, t2 = FDR_THRESHOLDS
+    return 1 if d >= t2 else (2 if d >= t1 else (3 if d > -t1 else (4 if d > -t2 else 5)))
+
+def _fdr_measure_cv(eta):
+    """CV xG drużyny w pojedynczym meczu (po wyrównaniu o miejsce meczu), z danych kolejka po kolejce. None gdy za mało danych."""
+    try:
+        ff = finished_fix[finished_fix['event'].notna()]
+        cnt, ha_map = {}, {}
+        for r in ff.itertuples():
+            for t, ha in ((int(r.team_h), 'H'), (int(r.team_a), 'A')):
+                cnt[(t, int(r.event))] = cnt.get((t, int(r.event)), 0) + 1
+                ha_map[(t, int(r.event))] = ha
+        eid_team = dict(zip(df_p['id'], df_p['team_id']))
+        xg_tg = {}
+        for gw_k, d_k in gw_live_raw.items():
+            for eid_k, st_k in d_k.items():
+                t_k = eid_team.get(eid_k)
+                if t_k is not None:
+                    xg_tg[(int(t_k), int(gw_k))] = xg_tg.get((int(t_k), int(gw_k)), 0.0) + float(st_k.get('xg', 0.0))
+        per_team = {}
+        for (t_k, gw_k), v in xg_tg.items():
+            if cnt.get((t_k, gw_k)) == 1:
+                per_team.setdefault(t_k, []).append(v / (eta if ha_map[(t_k, gw_k)] == 'H' else 1.0 / eta))
+        ss, dof, allv = 0.0, 0, []
+        for t_k, vals in per_team.items():
+            if len(vals) >= 4:
+                arr = np.array(vals); ss += float(((arr - arr.mean()) ** 2).sum()); dof += len(arr) - 1; allv += vals
+        if dof < 40 or not allv:
+            return None
+        cv_m = math.sqrt(ss / dof) / float(np.mean(allv))
+        return float(min(max(cv_m, 0.40), 0.80))
+    except Exception:
+        return None
+
+def _fdr_v2_build():
+    shorts = [str(s) for s in df_clubs['Skrót']]
+    idx = {s: i for i, s in enumerate(shorts)}
+    N = len(shorts)
+    n_arr = df_clubs['matches'].astype(float).values
+    F0 = df_clubs['NPxG'].astype(float).values; A0 = df_clubs['NPxGA'].astype(float).values
+    Gs = df_clubs['goals'].astype(float).values; GAs = df_clubs['ga'].astype(float).values
+    ff = finished_fix[finished_fix['event'].notna()].copy()
+    ti_l, oi_l, home_l = [], [], []
+    for r in ff.itertuples():
+        th, ta = id_to_short.get(int(r.team_h)), id_to_short.get(int(r.team_a))
+        if th in idx and ta in idx:
+            ti_l += [idx[th], idx[ta]]; oi_l += [idx[ta], idx[th]]; home_l += [1, 0]
+    ti = np.array(ti_l, dtype=int); oi = np.array(oi_l, dtype=int); is_home = np.array(home_l, dtype=bool)
+    n_matches = len(ti_l) // 2
+
+    # --- czynnik gospodarza (na stronę)
+    if FDR_ETA is not None:
+        eta, eta_src = float(FDR_ETA), "ręcznie"
     else:
-        mod_ppda = 0.0
-    sila = r['xGD'] + mod_ppda
-    if sila >= med_npxgc90 * 0.8: return 5
-    elif sila >= med_npxgc90 * 0.4: return 4
-    elif sila >= 0: return 3
-    elif sila >= -(med_npxgc90 * 0.5): return 2
-    else: return 1
+        H_g = float(ff['team_h_score'].sum()); A_g = float(ff['team_a_score'].sum())
+        eta_hat = math.sqrt(H_g / A_g) if (H_g > 0 and A_g > 0) else 1.12
+        eta = (n_matches * eta_hat + 200 * 1.12) / (n_matches + 200)      # skurczenie do 1.12 (200 "pseudo-meczów")
+        eta_src = f"z wyników {eta_hat:.3f}, N={n_matches}"
+    eta = min(max(eta, 1.0), 1.25)
 
-def calc_fdr_atk(r):
-    v = r['NPxGA'] / max(float(r['matches']), 1.0)
-    if v < 1.1: return 5
-    elif v < 1.35: return 4
-    elif v < 1.6: return 3
-    elif v < 1.85: return 2
-    else: return 1
+    # --- szum: CV xG (zmierzone lub założone), gole ~ Poisson
+    cv_meas = _fdr_measure_cv(eta) if FDR_CV_XG is None else None
+    cv = float(FDR_CV_XG) if FDR_CV_XG is not None else (cv_meas if cv_meas is not None else 0.58)
+    cv_src = "ręcznie" if FDR_CV_XG is not None else ("zmierzone" if cv_meas is not None else "założone")
+    n_bar = max(float(n_arr.mean()), 1.0)
+    lam_g = max(float(Gs.sum() / max(n_arr.sum(), 1.0)), 0.5)
+    var_x = cv ** 2 / n_bar + FDR_TAU ** 2
+    var_g = (1.0 / lam_g) / n_bar
+    w_g = var_x / (var_x + var_g)                  # ważenie precyzją: waga goli
+    var_comb = 1.0 / (1.0 / var_x + 1.0 / var_g)   # wariancja szumu połączonej oceny (skala względna)
+    Fb = (1 - w_g) * F0 + w_g * Gs
+    Ab = (1 - w_g) * A0 + w_g * GAs
 
-def calc_fdr_def(r):
-    v = r['NPxG'] / max(float(r['matches']), 1.0)
-    if v > 1.9: return 5
-    elif v > 1.6: return 4
-    elif v > 1.3: return 3
-    elif v > 1.0: return 2
-    else: return 1
+    # --- siła ataku a_i i "dziurawość" obrony d_j (model mnożnikowy, iteracyjnie)
+    a = np.ones(N); d = np.ones(N)
+    mu = float(Fb.sum() / max(n_arr.sum(), 1.0))
+    use_fit = (n_matches >= 10) and (n_bar >= FDR_MIN_MATCHES)
+    if use_fit:
+        Hf = np.where(is_home, eta, 1.0 / eta)
+        for _ in range(200):
+            den_a = np.bincount(ti, weights=mu * d[oi] * Hf, minlength=N)
+            a = np.where(den_a > 0, Fb / np.where(den_a > 0, den_a, 1.0), 1.0)
+            den_d = np.bincount(ti, weights=mu * a[oi] / Hf, minlength=N)
+            d = np.where(den_d > 0, Ab / np.where(den_d > 0, den_d, 1.0), 1.0)
+            a = a / a.mean(); d = d / d.mean()
+            den_mu = float(np.bincount(ti, weights=a[ti] * d[oi] * Hf, minlength=N).sum())
+            mu = float(Fb.sum() / den_mu) if den_mu > 0 else mu
+        if not (np.all(np.isfinite(a)) and np.all(np.isfinite(d)) and np.isfinite(mu) and 0.3 <= mu <= 4.0):
+            use_fit = False
+    if not use_fit:
+        # za mało meczów (lub brak zbieżności): proste ilorazy per mecz względem średniej ligi, bez korekty o terminarz
+        mu = float(Fb.sum() / max(n_arr.sum(), 1.0))
+        pm_f = np.where(n_arr > 0, Fb / np.maximum(n_arr, 1.0), mu); pm_a = np.where(n_arr > 0, Ab / np.maximum(n_arr, 1.0), mu)
+        a = pm_f / max(float(pm_f.mean()), 1e-9); d = pm_a / max(float(pm_a.mean()), 1e-9)
+    a = np.clip(a, 0.2, 5.0); d = np.clip(d, 0.2, 5.0)
 
-df_clubs['FDR'] = df_clubs.apply(calc_fdr_overall, axis=1)
-df_clubs['FDR_Atak'] = df_clubs.apply(calc_fdr_atk, axis=1)
-df_clubs['FDR_Obrona'] = df_clubs.apply(calc_fdr_def, axis=1)
+    # --- skurczenie (empirical Bayes): rho = 1 - szum / zmienność obserwowana
+    def _rho(r):
+        obs = float(np.log(r).var(ddof=1)) if N > 1 else 0.0
+        return float(min(1.0, max(FDR_RHO_MIN, 1.0 - var_comb / obs))) if obs > 0 else FDR_RHO_MIN
+    rho_a, rho_d = (_rho(a), _rho(d)) if n_bar >= FDR_MIN_MATCHES else (FDR_RHO_MIN, FDR_RHO_MIN)
+    a_s = np.exp(rho_a * np.log(a)); d_s = np.exp(rho_d * np.log(d))
+
+    # --- K: bazowe punkty ofensywne regularnego MID/FWD na mecz
+    if FDR_K_ATTACK is not None:
+        K_att, k_src = float(FDR_K_ATTACK), "ręcznie"
+    else:
+        reg = df_p[(df_p['Pozycja'].isin(['MID', 'FWD'])) & (df_p['min'] >= 0.55 * 90.0 * float(n_arr.max()))].copy()
+        if len(reg) >= 30:
+            reg['atk_pts'] = reg['xG90'] * np.where(reg['Pozycja'] == 'MID', 5.0, 4.0) + reg['xA90'] * 3.0
+            K_att = 0.5 * (float(np.average(reg['atk_pts'], weights=reg['min'])) + float(reg.sort_values('atk_pts', ascending=False).head(60)['atk_pts'].mean()))
+            k_src = f"z danych, N={len(reg)}"
+        else:
+            K_att, k_src = 1.6, "domyślne"
+
+    # --- trudność w punktach FPL: tabela (rywal, miejsce MOJEJ drużyny) i wersja neutralna
+    base_def = _fdr_e_def(mu)
+    tbl, neutral, g_def = {}, {}, {}
+    for j, s in enumerate(shorts):
+        for ha in ('H', 'A', 'N'):
+            Hm = eta if ha == 'H' else (1.0 / eta if ha == 'A' else 1.0)
+            d_atk = K_att * (d_s[j] * Hm - 1.0)                     # + = łatwiej o punkty w ataku
+            lam = mu * a_s[j] / Hm
+            d_def = _fdr_e_def(lam) - base_def                       # + = łatwiej o czyste konto
+            row = {'atk': _fdr_cls_from_delta(d_atk), 'def': _fdr_cls_from_delta(d_def),
+                   'ovr': _fdr_cls_from_delta(0.5 * (d_atk + d_def)),
+                   'd_atk': d_atk, 'd_def': d_def, 'cs': math.exp(-lam)}
+            if ha == 'N':
+                neutral[s] = row
+            else:
+                tbl[(s, ha)] = row
+        g_def[s] = mu * d_s[j]
+    diag = {'eta': eta, 'eta_src': eta_src, 'cv': cv, 'cv_src': cv_src, 'w_g': w_g, 'rho_a': rho_a, 'rho_d': rho_d,
+            'K': K_att, 'k_src': k_src, 'mu': mu, 'n_matches': n_matches, 'sd_noise': math.sqrt(var_comb),
+            'fit': 'z korektą o terminarz' if use_fit else 'proste ilorazy (za mało meczów)'}
+    return {'tbl': tbl, 'neutral': neutral, 'g_def': g_def, 'diag': diag}
+
+fdr_v2 = None
+if FDR_MODEL == "v2":
+    try:
+        fdr_v2 = _fdr_v2_build()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        print("!!! FDR v2: BŁĄD obliczeń (szczegóły powyżej). Przechodzę awaryjnie na tryb 'legacy', żeby strona się wygenerowała.")
+        FDR_MODEL = "legacy"
+
+if FDR_MODEL == "v2":
+    df_clubs['Taktyczne xGC90'] = df_clubs['Skrót'].map(fdr_v2['g_def']).astype(float)   # oczekiwane gole stracone vs przeciętny atak (neutralnie, po korekcie)
+    df_clubs['xGD'] = (df_clubs['NPxG'] - df_clubs['NPxGA']) / m_denom
+    df_clubs['FDR'] = df_clubs['Skrót'].map(lambda s_: fdr_v2['neutral'][str(s_)]['ovr']).astype(int)
+    df_clubs['FDR_Atak'] = df_clubs['Skrót'].map(lambda s_: fdr_v2['neutral'][str(s_)]['atk']).astype(int)
+    df_clubs['FDR_Obrona'] = df_clubs['Skrót'].map(lambda s_: fdr_v2['neutral'][str(s_)]['def']).astype(int)
+    _dg = fdr_v2['diag']
+    print(f"FDR v2: eta={_dg['eta']:.3f} ({_dg['eta_src']}) | CV_xG={_dg['cv']:.2f} ({_dg['cv_src']}) | waga goli={_dg['w_g']:.2f} | "
+          f"rho atak/obrona={_dg['rho_a']:.2f}/{_dg['rho_d']:.2f} | K={_dg['K']:.2f} pkt ({_dg['k_src']}) | mu={_dg['mu']:.3f} | {_dg['fit']}")
+    print("   klasy (rywal neutralnie): ATK", dict(sorted(df_clubs['FDR_Atak'].value_counts().items())),
+          "| DEF", dict(sorted(df_clubs['FDR_Obrona'].value_counts().items())))
+else:
+    _w_fdr = min(max(float(FDR_GOALS_WEIGHT), 0.0), 1.0)
+    _m_fdr = df_clubs['matches'].clip(lower=1).astype(float)
+    # Siła obrony rywala (do FDR Atak) i siła ataku rywala (do FDR Obrona): xG-owa wartość + częściowa regresja do goli
+    df_clubs['_fdr_def_str'] = (1 - _w_fdr) * (df_clubs['NPxGA'] / _m_fdr) + _w_fdr * (df_clubs['ga'] / _m_fdr)
+    df_clubs['_fdr_att_str'] = (1 - _w_fdr) * (df_clubs['NPxG'] / _m_fdr) + _w_fdr * (df_clubs['goals'] / _m_fdr)
+
+    def calc_takt_xgc90(r):
+        base = r['_fdr_def_str']
+        if not FDR_USE_PPDA_MOD:
+            return base
+        m_s = max(float(r['matches']), 1.0)
+        xgc_m = r['NPxGA'] / m_s
+        ppda = r['PPDA']
+        if ppda < 11 and xgc_m < 1.2: mod = 0.85
+        elif ppda < 11 and xgc_m >= 1.2: mod = 1.2
+        elif ppda > 14 and xgc_m < 1.2: mod = 0.9
+        elif ppda > 14 and xgc_m >= 1.2: mod = 1.05
+        else: mod = 1.0
+        return base * mod
+
+    df_clubs['Taktyczne xGC90'] = df_clubs.apply(calc_takt_xgc90, axis=1)
+    df_clubs['xGD'] = (df_clubs['NPxG'] - df_clubs['NPxGA']) / m_denom
+
+    # FDR Ogólny: ranking siły netto (atak - obrona), ta sama skala 1-4 co Atak/Obrona (dawne progi dawały max 4, "5" było nieosiągalne)
+    df_clubs['FDR'] = _calc_q_fdr_1_4(df_clubs['_fdr_att_str'] - df_clubs['_fdr_def_str'], higher_is_harder=True)
+    df_clubs['FDR_Atak'] = _calc_q_fdr_1_4(df_clubs['Taktyczne xGC90'], higher_is_harder=False)
+    df_clubs['FDR_Obrona'] = _calc_q_fdr_1_4(df_clubs['_fdr_att_str'], higher_is_harder=True)
 
 short_to_overall = dict(zip(df_clubs['Skrót'], df_clubs['FDR']))
 short_to_atk = dict(zip(df_clubs['Skrót'], df_clubs['FDR_Atak']))
 short_to_def = dict(zip(df_clubs['Skrót'], df_clubs['FDR_Obrona']))
+
+def _fdr_cls(kind, opp, ha):
+    """Klasa FDR (1-5) meczu z rywalem `opp`, gdy moja drużyna gra u siebie (ha='H') lub na wyjeździe (ha='A').
+    kind: 'ovr' (ogólny), 'atk' (MID/FWD), 'def' (DEF/GKP)."""
+    if FDR_MODEL == "v2":
+        row = fdr_v2['tbl'].get((str(opp), ha))
+        return int(row[kind]) if row else 3
+    base = {'ovr': short_to_overall, 'atk': short_to_atk, 'def': short_to_def}[kind]
+    return min(5, int(base.get(opp, 3)) + (1 if ha == 'A' else 0))
 short_to_xga = dict(zip(df_clubs['Skrót'], df_clubs['xGA']))
 short_to_npxga = dict(zip(df_clubs['Skrót'], df_clubs['NPxGA']))
 short_to_xg = dict(zip(df_clubs['Skrót'], df_clubs['xG']))
@@ -934,10 +1190,9 @@ for _, t_row in teams_df.sort_values('name').iterrows():
                 else:
                     opp = id_to_short[int(mr['team_h'])]
                     ha = "A"
-                away_add = 1 if ha == "A" else 0
-                f_ov = min(5, short_to_overall.get(opp, 3) + away_add)
-                f_atk = min(5, short_to_atk.get(opp, 3) + away_add)
-                f_def = min(5, short_to_def.get(opp, 3) + away_add)
+                f_ov = _fdr_cls('ovr', opp, ha)
+                f_atk = _fdr_cls('atk', opp, ha)
+                f_def = _fdr_cls('def', opp, ha)
                 parts.append(f"{opp}-{ha}")
                 ov_l.append(f_ov); atk_l.append(f_atk); def_l.append(f_def)
                 m_details.append((opp, ha))
@@ -1399,7 +1654,7 @@ for _, p in df_p.iterrows():
             age = max(0, ref_gw_ewma - gw_id_h)
             w = math.exp(-ewma_lam * age)
             w_min_sum += w * h['min']
-            npxg_h = max(0.0, h['xg'] - h['pen_att'] * 0.78)
+            npxg_h = max(0.0, h['xg'] - (h['pen_att'] * 0.78 if NPXG_SOURCE == "calc" else 0.0))
             w_npxg_sum += w * npxg_h
             w_xa_sum += w * h['xa']
             w_dc_sum += w * h['dc']
@@ -1766,27 +2021,22 @@ df_players_out['Cena'] = df_players_out['Cena'].round(1)
 # Rekalibracja FDR Atak (Taktyczne xGC90) i FDR Obrona (NPxG/90) do skali bazowej 1-4 (percentyle 20/30/30/20)
 import re as _re_fdr
 
-def _calc_q_fdr_1_4(series, higher_is_harder=True):
-    ranks = series.rank(ascending=higher_is_harder, method='average')
-    n = max(len(series), 1)
-    return [1 if r / n <= 0.20 else (2 if r / n <= 0.50 else (3 if r / n <= 0.80 else 4)) for r in ranks]
-
-_npxg90_s = df_pl_out['NPxG'] / df_pl_out['matches'].clip(lower=1)
-_fdr_atk_vals = _calc_q_fdr_1_4(df_pl_out['Taktyczne xGC90'], higher_is_harder=False)
-_fdr_def_vals = _calc_q_fdr_1_4(_npxg90_s, higher_is_harder=True)
+_fdr_atk_vals = df_pl_out['Skrót'].map(dict(zip(df_clubs['Skrót'], df_clubs['FDR_Atak']))).tolist()
+_fdr_def_vals = df_pl_out['Skrót'].map(dict(zip(df_clubs['Skrót'], df_clubs['FDR_Obrona']))).tolist()
 
 _short_fdr_atk = dict(zip(df_pl_out['Skrót'], _fdr_atk_vals))
 _short_fdr_def = dict(zip(df_pl_out['Skrót'], _fdr_def_vals))
 _team_fdr_atk = dict(zip(df_pl_out['team'], _fdr_atk_vals))
 _team_fdr_def = dict(zip(df_pl_out['team'], _fdr_def_vals))
 
-def _match_fdr_from_text(text, opp, ha, base_map):
+def _match_fdr_from_text(text, opp, ha, kind):
+    """Średnia klasa FDR z meczów w tekście komórki (np. 'ARS-H + MCI-A'). kind: 'atk' | 'def' | 'ovr'."""
     pairs = _re_fdr.findall(r'([A-Z]{3})-([HA])', str(text or ''))
     if not pairs and opp:
         pairs = [(opp, ha)]
     if not pairs:
         return 0
-    vals = [min(5, base_map.get(o, 3) + (1 if h == 'A' else 0)) for o, h in pairs]
+    vals = [_fdr_cls(kind, o, h) for o, h in pairs]
     return int(round(sum(vals) / len(vals)))
 
 for _row in fdr_matrix:
@@ -1794,16 +2044,16 @@ for _row in fdr_matrix:
         _row['FDR_Atak'] = _team_fdr_atk[_row['Klub']]
         _row['FDR_Obrona'] = _team_fdr_def[_row['Klub']]
     for _fx in _row.get('fixtures', []):
-        _fx['fdr_atk'] = _match_fdr_from_text(_fx.get('text'), _fx.get('opp'), _fx.get('ha'), _short_fdr_atk)
-        _fx['fdr_def'] = _match_fdr_from_text(_fx.get('text'), _fx.get('opp'), _fx.get('ha'), _short_fdr_def)
+        _fx['fdr_atk'] = _match_fdr_from_text(_fx.get('text'), _fx.get('opp'), _fx.get('ha'), 'atk')
+        _fx['fdr_def'] = _match_fdr_from_text(_fx.get('text'), _fx.get('opp'), _fx.get('ha'), 'def')
 
 for _sh, _gw_dict in team_fixtures_short.items():
     for _gw_k, _fx in _gw_dict.items():
-        _fx['fdr_atk'] = _match_fdr_from_text(_fx.get('text'), _fx.get('opp'), _fx.get('ha'), _short_fdr_atk)
-        _fx['fdr_def'] = _match_fdr_from_text(_fx.get('text'), _fx.get('opp'), _fx.get('ha'), _short_fdr_def)
+        _fx['fdr_atk'] = _match_fdr_from_text(_fx.get('text'), _fx.get('opp'), _fx.get('ha'), 'atk')
+        _fx['fdr_def'] = _match_fdr_from_text(_fx.get('text'), _fx.get('opp'), _fx.get('ha'), 'def')
 
 for _kr in kokpit_rows:
-    _bmap = _short_fdr_atk if _kr.get('Pozycja') in ('MID', 'FWD') else _short_fdr_def
+    _bmap = 'atk' if _kr.get('Pozycja') in ('MID', 'FWD') else 'def'
     for _mi in ('m1', 'm2', 'm3', 'm4', 'm5', 'm6'):
         _m = _kr.get(_mi)
         if isinstance(_m, dict):
@@ -1811,7 +2061,7 @@ for _kr in kokpit_rows:
 
 if 'buk_rows' in globals():
     for _br in buk_rows:
-        _br['FDR_Atk'] = _match_fdr_from_text(_br.get('Mecz'), '', '', _short_fdr_atk)
+        _br['FDR_Atk'] = _match_fdr_from_text(_br.get('Mecz'), '', '', 'atk')
 def _safe_json_clean(obj):
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else 0.0
@@ -1843,6 +2093,52 @@ json_def_squad = _safe_json_dumps(default_planer_squad)
 json_def_targets = _safe_json_dumps(default_planer_targets)
 
 print("5/5 Budowanie pliku index.html...")
+# Teksty podpowiedzi (ⓘ) dla FDR - zależne od trybu (bez apostrofów: trafiają do JS w pojedynczych cudzysłowach)
+if FDR_MODEL == "v2":
+    _dg = fdr_v2['diag']
+    _t1, _t2 = FDR_THRESHOLDS
+    takt_tip_body = (f"Oczekiwane gole stracone przeciw <b>przeciętnemu atakowi</b> na neutralnym boisku, po korekcie o terminarz i skurczeniu do średniej "
+        f"(ocena = {int(round((1 - _dg['w_g']) * 100))}% xGA + {int(round(_dg['w_g'] * 100))}% gole stracone, zaufanie do oceny {int(round(_dg['rho_d'] * 100))}%). "
+        "<b>Im wyższa wartość, tym łatwiej o gole przeciw tej drużynie.</b>")
+    fdr_tip_pl = (f"Trudność rywala na neutralnym boisku, skala <b>1 = najłatwiejszy, 5 = najtrudniejszy</b>, liczona w punktach FPL na mecz "
+        f"(klasy: Δ ≥ +{_t2:.2f} → 1, ≥ +{_t1:.2f} → 2, ±{_t1:.2f} → 3, ≤ −{_t1:.2f} → 4, ≤ −{_t2:.2f} → 5). Dom i wyjazd są uwzględnione w kalendarzu.")
+    fdr_tip_all = ("Ogólna trudność meczu: średnia z trudności dla ataku i dla obrony, w punktach FPL na mecz względem przeciętnego rywala. "
+        f"Skala 1–5, <b>miejsce meczu wchodzi do modelu</b> (gospodarz strzela ok. {int(round((_dg['eta'] ** 2 - 1) * 100))}% więcej niż gość), bez stałego +1 za wyjazd.")
+    fdr_tip_atk = (f"Trudność dla graczy ofensywnych: o ile punktów FPL na mecz mniej (lub więcej) można się spodziewać niż przeciw przeciętnej obronie. "
+        f"Liczone z siły obrony rywala i miejsca meczu; baza ofensywna ok. {_dg['K']:.1f} pkt na mecz. <b>Im wyższa (1–5), tym trudniej o punkty w ataku.</b>")
+    fdr_tip_def = ("Trudność dla obrońców i bramkarzy: zmiana oczekiwanych punktów FPL z czystego konta i straconych goli (rozkład Poissona) względem przeciętnego rywala, "
+        "z siły ataku rywala i miejsca meczu. <b>Im wyższa (1–5), tym trudniej o czyste konto.</b>")
+else:
+    _w_pct = int(round(_w_fdr * 100)); _x_pct = 100 - _w_pct
+    _mix_def = f"{_x_pct}% xGA + {_w_pct}% gole stracone na mecz" if _w_pct > 0 else "xGA na mecz"
+    _mix_att = f"{_x_pct}% xG + {_w_pct}% gole strzelone na mecz" if _w_pct > 0 else "xG na mecz"
+    if FDR_USE_PPDA_MOD:
+        takt_tip_body = (f"Siła obrony rywala do FDR Atak: <b>({_mix_def}) × mnożnik stylu</b>:<br>"
+            "• ostry pressing (&lt;11) + szczelna obrona (&lt;1.2) → <b>×0.85</b><br>• ostry pressing (&lt;11) + dziurawa obrona (≥1.2) → <b>×1.20</b><br>"
+            "• głęboki blok (&gt;14) + szczelna obrona (&lt;1.2) → <b>×0.90</b><br>• głęboki blok (&gt;14) + słaba obrona (≥1.2) → <b>×1.05</b>.")
+    else:
+        takt_tip_body = (f"Siła obrony rywala do FDR Atak: <b>{_mix_def}</b>. Częściowa regresja do goli ogranicza wpływ szczęścia i pecha w małej próbce. "
+            "Dawny mnożnik PPDA jest wyłączony (FDR_USE_PPDA_MOD). <b>Im wyższa wartość, tym łatwiej o gole przeciw tej drużynie.</b>")
+    fdr_tip_pl = "Wskaźnik trudności rywala (<b>1 = najłatwiejszy, 4 = najtrudniejszy</b>; w meczu wyjazdowym +1, maks. 5): ranking klubów wg siły netto (siła ataku − siła obrony)."
+    fdr_tip_all = (f"Ogólna trudność rywala: ranking klubów wg siły netto (<b>{_mix_att}</b> minus <b>{_mix_def}</b>). "
+        "Skala bazowa 1–4 (20/30/30/20% klubów), <b>na wyjeździe +1, maks. 5</b>. Im wyższa liczba, tym trudniejszy mecz.")
+    fdr_tip_atk = (f"Trudność meczu dla graczy ofensywnych na podstawie <b>Taktycznego xGC90</b> rywala (<b>{_mix_def}</b>; skala bazowa 1–4, +1 na wyjeździe). "
+        "<b>Im wyższa (1–5), tym trudniej o punkty w ataku.</b>")
+    fdr_tip_def = (f"Trudność meczu dla obrońców i bramkarzy na podstawie siły ataku rywala (<b>{_mix_att}</b>; skala bazowa 1–4, +1 na wyjeździe). "
+        "<b>Im wyższa (1–5), tym trudniej o czyste konto.</b>")
+
+# Teksty podpowiedzi (ⓘ) dla NPxG / NPxGA - zależne od trybu (bez apostrofów: trafiają do JS w pojedynczych cudzysłowach)
+_n_us = len(understat_ovr)
+_us_txt = f"Dane z Understat (wklejone ręcznie) dla {_n_us}/{len(df_clubs)} klubów. " if _n_us > 0 else ""
+if NPXG_SOURCE == "calc":
+    npxg_tip_body = _us_txt + "Oczekiwane bramki drużyny bez rzutów karnych (wyliczone przez skrypt z PitchAPI i karnych z FPL)."
+    npxga_tip_body = _us_txt + "Oczekiwane bramki stracone bez rzutów karnych (wyliczone przez skrypt z PitchAPI na podstawie NPxG rywali)."
+else:
+    _rest = " Pozostałe kluby: równe xG." if _n_us > 0 else ""
+    npxg_tip_body = _us_txt + "Tryb tymczasowy: <b>NPxG = xG</b> (do czasu naprawy danych NPxG w Understat)." + _rest
+    _rest_a = " Pozostałe kluby: równe xGA." if _n_us > 0 else ""
+    npxga_tip_body = _us_txt + "Tryb tymczasowy: <b>NPxGA = xGA</b> (do czasu naprawy danych NPxG w Understat)." + _rest_a
+
 html_app = f"""<!DOCTYPE html>
 <html lang="pl">
 <head>
@@ -2149,6 +2445,7 @@ html_app = f"""<!DOCTYPE html>
   <div>📊 FPL Plik</div>
   <div class="badge">
     <span>🕒 {updated_at}</span>
+    <span>| FDR: {'v2' if FDR_MODEL == 'v2' else 'legacy'} · NPxG: {'= xG' if NPXG_SOURCE == 'xg' else 'wyliczone'}</span>
     <span>| Najbliższa: GW{next_gw_num}</span>
     <span>| Forma L5: {l5_label}<span class="info-icon" data-tip="TOP_L5" onclick="event.stopPropagation(); toggleTip(this)" onmouseenter="showTip(this)" onmouseleave="hideTip()">ⓘ</span></span>
     <span>| Mediana NPxGC/90: {med_npxgc90:.3f}<span class="info-icon" data-tip="TOP_XGC" onclick="event.stopPropagation(); toggleTip(this)" onmouseenter="showTip(this)" onmouseleave="hideTip()">ⓘ</span></span>
@@ -2419,14 +2716,14 @@ const TIPS = {{
 
   // Zakładka 1: Tabela Premier League
   PL_XG: {{ title: 'xG (Expected Goals)', body: 'Oczekiwane bramki zdobyte. Suma jakości wszystkich oddanych strzałów drużyny.' }},
-  PL_NPXG: {{ title: 'NPxG (Non-Penalty xG)', body: 'Oczekiwane bramki drużyny bez rzutów karnych (wyliczone z PitchAPI na podstawie strzałów bez rzutów karnych).' }},
+  PL_NPXG: {{ title: 'NPxG (Non-Penalty xG)', body: '{npxg_tip_body}' }},
   PL_XGA: {{ title: 'xGA (Expected Goals Against)', body: 'Oczekiwane bramki stracone — im niższa wartość, tym szczelniejsza defensywa.' }},
-  PL_NPXGA: {{ title: 'NPxGA (Non-Penalty xGA)', body: 'Oczekiwane bramki stracone bez rzutów karnych (wyliczone z PitchAPI na podstawie NPxG rywali).' }},
+  PL_NPXGA: {{ title: 'NPxGA (Non-Penalty xGA)', body: '{npxga_tip_body}' }},
   PL_PPDA: {{ title: 'PPDA (Intensywność pressingu)', body: 'Liczba podań, na jakie zespół pozwala rywalowi na jego połowie, zanim spróbuje odebrać piłkę. <b>Im niższa wartość, tym agresywniejszy pressing.</b><span class="tip-muted">Aktualizowane na żywo z PitchAPI.</span>' }},
   PL_OPPDA: {{ title: 'OPPDA (Odporność na pressing)', body: 'Średnia liczba podań, jaką drużyna wymienia na własnej połowie przed atakiem rywala. <b>Im wyższa wartość</b>, tym łatwiej zespół rozgrywa piłkę.' }},
-  PL_TAKT: {{ title: 'Taktyczne xGC90', body: 'Skorygowane zagrożenie defensywne z gry na mecz (<b>NPxGA / mecze × mnożnik stylu</b>):<br>• ostry pressing (&lt;11) + szczelna obrona (&lt;1.2) → <b>×0.85</b><br>• ostry pressing (&lt;11) + dziurawa obrona (≥1.2) → <b>×1.20</b><br>• głęboki blok (&gt;14) + szczelna obrona (&lt;1.2) → <b>×0.90</b><br>• głęboki blok (&gt;14) + słaba obrona (≥1.2) → <b>×1.05</b>.' }},
+  PL_TAKT: {{ title: 'Taktyczne xGC90', body: '{takt_tip_body}' }},
   PL_XGD: {{ title: 'xGD (Różnica xG na mecz)', body: 'Średnia różnica oczekiwanych bramek na mecz: <b>(NPxG − NPxGA) / mecze</b>. Pokazuje realną siłę netto drużyny.' }},
-  PL_FDR: {{ title: 'FDR (Wskaźnik trudności rywala)', body: 'Własny wskaźnik trudności rywala (<b>1 = najłatwiejszy, 5 = najtrudniejszy</b>) liczony na żywo z xGD i pressingu (PPDA).' }},
+  PL_FDR: {{ title: 'FDR (Wskaźnik trudności rywala)', body: '{fdr_tip_pl}' }},
 
   // Zakładka 2: Tabela Piłkarzy
   P_STATUS: {{ title: 'Status dostępności (FPL API)', body: 'Aktualna flaga zdrowia/zawieszenia z oficjalnego FPL API: 🟢 100%, 🟡 75%, 🟠 50%/25%, 🔴 0%. Najedź na kropkę, aby przeczytać komunikat.' }},
@@ -2436,9 +2733,9 @@ const TIPS = {{
   P_BONUS: {{ title: 'Bonus i BPS/90', body: 'Punkty bonusowe (1–3 pkt dla top 3 zawodników meczu wg systemu BPS) oraz średnia liczba punktów BPS na 90 minut.' }},
 
   // Zakładka 3: FDR
-  FDR_ALL: {{ title: 'FDR Ogólny', body: 'Ogólna trudność rywala wyliczona z xGD i PPDA. <b>Im wyższa liczba (1–5), tym trudniejszy mecz</b> (na wyjeździe +1, maks. 5).' }},
-  FDR_ATK: {{ title: 'Trudność dla Ataku (MID / FWD)', body: 'Trudność meczu dla Twoich graczy ofensywnych na podstawie <b>Taktycznego xGC90</b> rywala (xGA skorygowane o PPDA, skala bazowa 1–4 +1 na wyjeździe). <b>Im wyższa (1–5), tym trudniej o punkty w ataku.</b>' }},
-  FDR_DEF: {{ title: 'Trudność dla Obrony (DEF / GKP)', body: 'Trudność meczu dla Twoich obrońców i bramkarzy na podstawie <b>NPxG/mecz</b> rywala (skala bazowa 1–4 +1 na wyjeździe). <b>Im wyższa (1–5), tym trudniej o czyste konto.</b>' }},
+  FDR_ALL: {{ title: 'FDR Ogólny', body: '{fdr_tip_all}' }},
+  FDR_ATK: {{ title: 'Trudność dla Ataku (MID / FWD)', body: '{fdr_tip_atk}' }},
+  FDR_DEF: {{ title: 'Trudność dla Obrony (DEF / GKP)', body: '{fdr_tip_def}' }},
 
   // Zakładka 4: Kokpit
   K_XMINS: {{ title: 'xMins (Przewidywane minuty)', body: 'Oczekiwana liczba minut na mecz (miks sezonu i L5 z ochroną pewniaków wracających po krótkiej pauzie). Wyznacza szanse na 1 pkt za grę, 2 pkt za ≥60 min oraz skaluje statystyki.' }},
